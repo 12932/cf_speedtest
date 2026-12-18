@@ -31,6 +31,7 @@ mod http;
 use crate::http::HttpClient;
 
 mod raw_socket;
+mod signal;
 
 mod locations;
 mod table;
@@ -783,8 +784,7 @@ fn main() {
     let results_clone = Arc::clone(&results);
 
     // Set up CTRL-C handler
-    ctrlc::set_handler(move || {
-        CTRL_C_PRESSED.store(true, Ordering::Relaxed);
+    signal::install(move || {
         if !quiet {
             println!("\n\nReceived CTRL-C, printing current results...");
             if let Ok(current_results) = results_clone.lock() {

@@ -20,7 +20,6 @@ doc = false
 chrono = "0.4.46"
 rustls = { version = "0.23.49", default-features = false, features = ["std", "aws_lc_rs"] }
 webpki-roots = "1.0.12"
-ctrlc = "3.5.4"
 
 [profile.release]
 debug = false

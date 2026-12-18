@@ -19,6 +19,9 @@ static NEW_METAL_SLEEP_MILLIS: u64 = 250;
 // TARGET_TOTAL_STAGGER_MS / threads, clamped to [MIN, NEW_METAL_SLEEP_MILLIS].
 static TARGET_TOTAL_STAGGER_MS: u64 = 4000;
 static MIN_STAGGER_MS: u64 = 20;
+// Download read buffer. read() returns whatever has arrived, so a large buffer never
+// delays counting; it lets a slow or busy CPU drain a backlog in one call.
+const DOWNLOAD_READ_BUFFER: usize = 256 * 1024;
 
 mod args;
 use args::{TlsCipher, UserArgs};
@@ -156,16 +159,6 @@ fn get_appropriate_byte_unit_rate(bytes: u64) -> (String, String) {
     (format!("{a}/s"), format!("{b}it/s"))
 }
 
-fn get_appropriate_buff_size(speed: usize) -> u64 {
-    match speed {
-        0..=1000 => 4,
-        1001..=10000 => 32,
-        10001..=100000 => 512,
-        100001..=1000000 => 4096,
-        _ => 16384,
-    }
-}
-
 /// Extract a JSON string value by key, e.g. extract_json_string(json, "country") for "country":"AU"
 fn extract_json_string(json: &str, key: &str) -> Option<String> {
     let pattern = format!("\"{}\":\"", key);
@@ -258,7 +251,6 @@ fn upload_test(
     cipher: TlsCipher,
     bytes: usize,
     total_up_bytes_counter: &Arc<AtomicUsize>,
-    _current_speed: &Arc<AtomicUsize>,
     exit_signal: &Arc<AtomicBool>,
 ) -> Result<()> {
     let mut client = HttpClient::new(server, cipher)?;
@@ -296,10 +288,10 @@ fn download_test(
     cipher: TlsCipher,
     bytes_to_request: usize,
     total_bytes_counter: &Arc<AtomicUsize>,
-    current_down_speed: &Arc<AtomicUsize>,
     exit_signal: &Arc<AtomicBool>,
 ) -> Result<()> {
     let download_url = format!("{server}/__down?measId=0");
+    let mut buf = vec![0u8; DOWNLOAD_READ_BUFFER];
     // Keep making new requests until exit_signal is set
     loop {
         // exit if we have passed deadline
@@ -323,7 +315,6 @@ fn download_test(
         };
 
         let mut total_bytes_sank: usize = 0;
-        let mut buf = vec![0u8; 16384]; // pre-allocate at max buffer size
 
         // Read from this connection until it's exhausted
         loop {
@@ -332,13 +323,8 @@ fn download_test(
                 return Ok(());
             }
 
-            // if we are fast, take big chunks
-            // if we are slow, take small chunks
-            let current_recv_buff =
-                get_appropriate_buff_size(current_down_speed.load(Ordering::Relaxed)) as usize;
-
             // Read raw encrypted bytes directly from socket (no TLS decryption!)
-            let bytes_read = match conn.read_encrypted_bytes(&mut buf[..current_recv_buff]) {
+            let bytes_read = match conn.read_encrypted_bytes(&mut buf) {
                 Ok(n) => n,
                 Err(err) => {
                     if !CTRL_C_PRESSED.load(Ordering::Relaxed) {
@@ -414,13 +400,11 @@ fn spawn_test_threads<F>(
     target_test: Arc<F>,
     bytes_to_request: usize,
     total_bytes_counter: &Arc<AtomicUsize>,
-    current_speed: &Arc<AtomicUsize>,
     exit_signal: &Arc<AtomicBool>,
 ) -> Vec<JoinHandle<()>>
 where
     F: Fn(
             usize,
-            &Arc<AtomicUsize>,
             &Arc<AtomicUsize>,
             &Arc<AtomicBool>,
         ) -> std::result::Result<(), Box<dyn std::error::Error>>
@@ -436,7 +420,6 @@ where
     for i in 0..threads_to_spawn {
         let target_test_clone = Arc::clone(&target_test);
         let total_downloaded_bytes_counter = Arc::clone(total_bytes_counter);
-        let current_down_clone = Arc::clone(current_speed);
         let exit_signal_clone = Arc::clone(exit_signal);
         let handle = std::thread::spawn(move || {
             if i > 0 {
@@ -450,7 +433,6 @@ where
             match target_test_clone(
                 bytes_to_request,
                 &total_downloaded_bytes_counter,
-                &current_down_clone,
                 &exit_signal_clone,
             ) {
                 Ok(_) => {}
@@ -470,7 +452,6 @@ where
 fn run_download_test(config: &UserArgs, results: Arc<Mutex<TestResults>>, quiet: bool) {
     let total_downloaded_bytes_counter = Arc::new(AtomicUsize::new(0));
     let exit_signal = Arc::new(AtomicBool::new(false));
-    let current_down_speed = Arc::new(AtomicUsize::new(0));
     let down_deadline = Instant::now()
         + Duration::from_secs(get_test_time(
             config.test_duration_seconds,
@@ -480,18 +461,15 @@ fn run_download_test(config: &UserArgs, results: Arc<Mutex<TestResults>>, quiet:
     let server = config.server.clone();
     let cipher = config.cipher();
     let target_test = Arc::new(
-        move |bytes: usize,
-              total: &Arc<AtomicUsize>,
-              speed: &Arc<AtomicUsize>,
-              exit: &Arc<AtomicBool>|
-              -> Result<()> { download_test(&server, cipher, bytes, total, speed, exit) },
+        move |bytes: usize, total: &Arc<AtomicUsize>, exit: &Arc<AtomicBool>| -> Result<()> {
+            download_test(&server, cipher, bytes, total, exit)
+        },
     );
     let down_handles = spawn_test_threads(
         config.download_threads,
         target_test,
         config.bytes_to_download,
         &total_downloaded_bytes_counter,
-        &current_down_speed,
         &exit_signal,
     );
 
@@ -512,8 +490,6 @@ fn run_download_test(config: &UserArgs, results: Arc<Mutex<TestResults>>, quiet:
         let bytes_down = total_downloaded_bytes_counter.load(Ordering::Relaxed);
         let bytes_down_diff = bytes_down.saturating_sub(last_bytes_down);
 
-        // set current_down
-        current_down_speed.store(bytes_down_diff, Ordering::SeqCst);
         down_measurements.push(bytes_down_diff);
 
         // Update shared results
@@ -553,7 +529,6 @@ fn run_download_test(config: &UserArgs, results: Arc<Mutex<TestResults>>, quiet:
 fn run_upload_test(config: &UserArgs, results: Arc<Mutex<TestResults>>, quiet: bool) {
     let exit_signal = Arc::new(AtomicBool::new(false));
     let total_uploaded_bytes_counter = Arc::new(AtomicUsize::new(0));
-    let current_up_speed = Arc::new(AtomicUsize::new(0));
 
     let up_deadline = Instant::now()
         + Duration::from_secs(get_test_time(
@@ -564,18 +539,15 @@ fn run_upload_test(config: &UserArgs, results: Arc<Mutex<TestResults>>, quiet: b
     let server = config.server.clone();
     let cipher = config.cipher();
     let target_test = Arc::new(
-        move |bytes: usize,
-              total: &Arc<AtomicUsize>,
-              speed: &Arc<AtomicUsize>,
-              exit: &Arc<AtomicBool>|
-              -> Result<()> { upload_test(&server, cipher, bytes, total, speed, exit) },
+        move |bytes: usize, total: &Arc<AtomicUsize>, exit: &Arc<AtomicBool>| -> Result<()> {
+            upload_test(&server, cipher, bytes, total, exit)
+        },
     );
     let up_handles = spawn_test_threads(
         config.upload_threads,
         target_test,
         config.bytes_to_upload,
         &total_uploaded_bytes_counter,
-        &current_up_speed,
         &exit_signal,
     );
 

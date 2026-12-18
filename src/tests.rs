@@ -63,11 +63,9 @@ fn test_location_lookups() {
 fn test_download() {
     const BYTES_TO_REQUEST: usize = 1024;
     let total_bytes_counter = Arc::new(AtomicUsize::new(0));
-    let current_down = Arc::new(AtomicUsize::new(0));
     let exit_signal = Arc::new(AtomicBool::new(false));
 
     let total_downloaded_bytes_counter = Arc::clone(&total_bytes_counter);
-    let current_down_clone = Arc::clone(&current_down);
     let exit_signal_clone = Arc::clone(&exit_signal);
 
     let _handle = std::thread::spawn(move || {
@@ -76,7 +74,6 @@ fn test_download() {
             TEST_CIPHER,
             BYTES_TO_REQUEST,
             &total_downloaded_bytes_counter,
-            &current_down_clone,
             &exit_signal_clone,
         )
         .ok();
@@ -102,7 +99,6 @@ fn test_upload() {
     let exit_signal = Arc::new(AtomicBool::new(false));
 
     let total_bytes_uploaded_counter = Arc::clone(&upload_counter);
-    let current_speed = Arc::new(AtomicUsize::new(0));
     let exit_signal_clone = Arc::clone(&exit_signal);
 
     let _handle = std::thread::spawn(move || {
@@ -111,7 +107,6 @@ fn test_upload() {
             TEST_CIPHER,
             BYTES_TO_UPLOAD,
             &total_bytes_uploaded_counter,
-            &current_speed,
             &exit_signal_clone,
         )
         .ok();

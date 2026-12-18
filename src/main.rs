@@ -368,22 +368,17 @@ fn collect_preamble_data(server: &str, cipher: TlsCipher) -> PreambleData {
     let timestamp = get_current_timestamp();
     let (user_country, server_iata) =
         get_meta_info(server, cipher).expect("Couldn't get meta info");
-    let user_country_full = locations::CCA2_TO_COUNTRY_NAME
-        .get(&user_country as &str)
-        .unwrap_or(&"UNKNOWN")
+    let user_country_full = locations::lookup_country(&user_country)
+        .unwrap_or("UNKNOWN")
         .to_string();
     let (latency, jitter) =
         get_latency_and_jitter(server, cipher).expect("Couldn't get server latency");
 
-    let unknown_colo_info = ("UNKNOWN", "UNKNOWN");
-    let colo_info = locations::IATA_TO_CITY_COUNTRY
-        .get(&server_iata as &str)
-        .unwrap_or(&unknown_colo_info);
+    let colo_info = locations::lookup_iata(&server_iata).unwrap_or(("UNKNOWN", "UNKNOWN"));
 
     let server_city = colo_info.0.to_string();
-    let server_country = locations::CCA2_TO_COUNTRY_NAME
-        .get(colo_info.1)
-        .unwrap_or(&"UNKNOWN")
+    let server_country = locations::lookup_country(colo_info.1)
+        .unwrap_or("UNKNOWN")
         .to_string();
 
     PreambleData {

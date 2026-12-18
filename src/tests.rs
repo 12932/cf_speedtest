@@ -13,18 +13,50 @@ fn test_reachability() {
 fn test_server_location_is_known() {
     let (_country, colo) = get_meta_info(TEST_SERVER, TEST_CIPHER).expect("Couldn't get meta info");
 
-    let colo_info = locations::IATA_TO_CITY_COUNTRY
-        .get(&colo as &str)
+    let colo_info = locations::lookup_iata(&colo)
         .unwrap_or_else(|| panic!("Colo code '{}' not found in IATA_TO_CITY_COUNTRY", colo));
 
-    locations::CCA2_TO_COUNTRY_NAME
-        .get(colo_info.1)
-        .unwrap_or_else(|| {
-            panic!(
-                "Country code '{}' not found in CCA2_TO_COUNTRY_NAME",
-                colo_info.1
-            )
-        });
+    locations::lookup_country(colo_info.1).unwrap_or_else(|| {
+        panic!(
+            "Country code '{}' not found in CCA2_TO_COUNTRY_NAME",
+            colo_info.1
+        )
+    });
+}
+
+#[test]
+fn test_location_tables_sorted_and_unique() {
+    // Lookups use binary search, so each table must be strictly ascending by key
+    for w in locations::IATA_TO_CITY_COUNTRY.windows(2) {
+        assert!(
+            w[0].0 < w[1].0,
+            "IATA_TO_CITY_COUNTRY out of order or duplicate at '{}'",
+            w[1].0
+        );
+    }
+    for w in locations::CCA2_TO_COUNTRY_NAME.windows(2) {
+        assert!(
+            w[0].0 < w[1].0,
+            "CCA2_TO_COUNTRY_NAME out of order or duplicate at '{}'",
+            w[1].0
+        );
+    }
+}
+
+#[test]
+fn test_location_lookups() {
+    assert_eq!(locations::lookup_iata("PER"), Some(("Perth", "AU")));
+    assert_eq!(locations::lookup_country("AU"), Some("Australia"));
+    assert_eq!(locations::lookup_country("T1"), Some("Tor Network"));
+    assert_eq!(locations::lookup_iata("ZZZ"), None);
+    assert_eq!(locations::lookup_country("ZZ"), None);
+    // every colo's country code must resolve to a name
+    for (iata, (_, cc)) in locations::IATA_TO_CITY_COUNTRY {
+        assert!(
+            locations::lookup_country(cc).is_some(),
+            "{iata} has unknown country '{cc}'"
+        );
+    }
 }
 
 #[test]

@@ -1,11 +1,11 @@
 [package]
 name = "cf_speedtest"
-version = "0.8.1"
+version = "0.8.2"
 authors = ["https://github.com/12932"]
 repository = "https://github.com/12932/cf_speedtest"
 keywords = ["cross-platform", "speedtest", "cli", "speed", "test"]
 categories = ["command-line-utilities"]
-edition = "2021"
+edition = "2024"
 license = "MIT"
 description = "A command-line internet speed test tool"
 readme = "README.md"
@@ -17,12 +17,12 @@ path = "src/main.rs"
 doc = false
 
 [dependencies]
-ureq = "3.4.0"
-chrono = "0.4.45"
+ureq = "3.6.0"
+chrono = "0.4.46"
 argh = "0.1.19"
-rustls = { version = "0.23.43", default-features = false, features = ["ring"] }
-webpki-roots = "1.0.9"
-ctrlc = "3.5.2"
+rustls = { version = "0.23.49", default-features = false, features = ["aws_lc_rs"] }
+webpki-roots = "1.0.12"
+ctrlc = "3.5.4"
 phf = { version = "0.14", features = ["macros"] }
 
 [profile.release]

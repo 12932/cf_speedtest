@@ -1,11 +1,6 @@
-use rustls::RootCertStore;
 use rustls::crypto::CryptoProvider;
-use std::sync::Arc;
-use std::time::Duration;
-use ureq::Agent;
 
 use crate::args::TlsCipher;
-use crate::{CONNECT_TIMEOUT_MILLIS, OUR_USER_AGENT};
 
 pub fn crypto_provider_for(cipher: TlsCipher) -> CryptoProvider {
     let provider = rustls::crypto::aws_lc_rs::default_provider();
@@ -23,22 +18,4 @@ pub fn crypto_provider_for(cipher: TlsCipher) -> CryptoProvider {
         ],
         ..provider
     }
-}
-
-pub fn create_configured_agent(cipher: TlsCipher) -> Agent {
-    let mut root_store = RootCertStore::empty();
-    root_store.roots = webpki_roots::TLS_SERVER_ROOTS.to_vec();
-
-    let tls_config = ureq::tls::TlsConfig::builder()
-        .provider(ureq::tls::TlsProvider::Rustls)
-        .unversioned_rustls_crypto_provider(Arc::new(crypto_provider_for(cipher)))
-        .build();
-
-    let agent_config = Agent::config_builder()
-        .tls_config(tls_config)
-        .timeout_connect(Some(Duration::from_millis(CONNECT_TIMEOUT_MILLIS)))
-        .user_agent(OUR_USER_AGENT)
-        .build();
-
-    agent_config.into()
 }

@@ -3,7 +3,6 @@ use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
 use std::sync::{Arc, Mutex};
 use std::thread::JoinHandle;
 use std::time::{Duration, Instant};
-use ureq::Agent;
 
 static CTRL_C_PRESSED: AtomicBool = AtomicBool::new(false);
 
@@ -25,7 +24,8 @@ mod args;
 use args::{TlsCipher, UserArgs};
 
 mod agent;
-use crate::agent::create_configured_agent;
+mod http;
+use crate::http::HttpClient;
 
 mod raw_socket;
 
@@ -174,14 +174,20 @@ fn extract_json_string(json: &str, key: &str) -> Option<String> {
     Some(json[start..end].to_string())
 }
 
+/// Request path for `endpoint` on `server`, keeping any path prefix the server URL has
+fn path_of(server: &str, endpoint: &str) -> String {
+    let prefix = http::split_url(server)
+        .map(|(_, _, p)| p.trim_end_matches('/'))
+        .unwrap_or("");
+    format!("{prefix}{endpoint}")
+}
+
 /// Returns (user_country, colo_iata) from the /meta endpoint
 fn get_meta_info(server: &str, cipher: TlsCipher) -> Result<(String, String)> {
-    let agent = create_configured_agent(cipher);
-    let resp = agent
-        .get(format!("{server}/meta"))
-        .header("Referer", format!("{server}/"))
-        .call()?;
-    let body: String = resp.into_body().read_to_string()?;
+    let mut client = HttpClient::new(server, cipher)?;
+    let referer = format!("{server}/");
+    let body = client.get(&path_of(server, "/meta"), &[("Referer", &referer)])?;
+    let body = String::from_utf8_lossy(&body);
 
     let country = extract_json_string(&body, "country");
     // colo is nested: "colo":{"iata":"PER",...}
@@ -215,8 +221,9 @@ fn compute_jitter(latency_samples: &[Duration]) -> Duration {
 fn get_latency_and_jitter(server: &str, cipher: TlsCipher) -> Result<(Duration, Duration)> {
     let start = Instant::now();
 
-    let my_agent = create_configured_agent(cipher);
-    let cgi_url = format!("{server}/cdn-cgi/trace");
+    // One keep-alive connection, so samples after the first exclude the TCP/TLS handshake
+    let mut client = HttpClient::new(server, cipher)?;
+    let cgi_path = path_of(server, "/cdn-cgi/trace");
     let mut latency_vec = Vec::new();
 
     for _ in 0..LATENCY_TEST_COUNT {
@@ -228,7 +235,7 @@ fn get_latency_and_jitter(server: &str, cipher: TlsCipher) -> Result<(Duration, 
 
         let now = Instant::now();
 
-        let _response = my_agent.get(&cgi_url).call()?.body_mut().read_to_string();
+        let _response = client.get(&cgi_path, &[])?;
 
         let total_time = now.elapsed();
         latency_vec.push(total_time);
@@ -254,35 +261,28 @@ fn upload_test(
     _current_speed: &Arc<AtomicUsize>,
     exit_signal: &Arc<AtomicBool>,
 ) -> Result<()> {
-    let agent: Agent = create_configured_agent(cipher);
-    let upload_url = format!("{server}/__up?measId=0");
+    let mut client = HttpClient::new(server, cipher)?;
+    let upload_path = path_of(server, "/__up?measId=0");
 
     loop {
-        let upload_helper = UploadHelper {
+        let mut upload_helper = UploadHelper {
             bytes_to_send: bytes,
             byte_ctr: Arc::new(AtomicUsize::new(0)),
             total_uploaded_counter: total_up_bytes_counter.clone(),
             exit_signal: exit_signal.clone(),
         };
 
-        let body = ureq::SendBody::from_owned_reader(upload_helper);
-
-        let resp = match agent
-            .post(&upload_url)
-            .header("Content-Type", "text/plain;charset=UTF-8")
-            .send(body)
-        {
-            Ok(resp) => resp,
-            Err(err) => {
-                if !CTRL_C_PRESSED.load(Ordering::Relaxed) {
-                    eprintln!("Error in upload thread: {err}");
-                }
-                return Ok(());
+        // Streams the body chunked, then reads and discards the response
+        if let Err(err) = client.post_chunked(
+            &upload_path,
+            &[("Content-Type", "text/plain;charset=UTF-8")],
+            &mut upload_helper,
+        ) {
+            if !CTRL_C_PRESSED.load(Ordering::Relaxed) {
+                eprintln!("Error in upload thread: {err}");
             }
-        };
-
-        // Process the response
-        let _ = std::io::copy(&mut resp.into_body().into_reader(), &mut std::io::sink());
+            return Ok(());
+        }
 
         if exit_signal.load(Ordering::Relaxed) {
             return Ok(());

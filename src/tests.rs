@@ -466,3 +466,102 @@ fn test_format_case_insensitive() {
     assert!(args_csv.validate().is_ok());
     assert_eq!(args_csv.format.as_deref(), Some("csv"));
 }
+
+fn parse_run(args: &[&str]) -> UserArgs {
+    match UserArgs::parse(args.iter().copied()).expect("should parse") {
+        args::ParsedArgs::Run(a) => a,
+        args::ParsedArgs::Help => panic!("unexpected help"),
+    }
+}
+
+#[test]
+fn test_args_defaults() {
+    assert_eq!(parse_run(&[]), UserArgs::default());
+    let d = UserArgs::default();
+    assert_eq!(d.download_threads, 8);
+    assert_eq!(d.upload_threads, 8);
+    assert_eq!(d.bytes_to_download, 100 * 1024 * 1024);
+    assert_eq!(d.bytes_to_upload, 50 * 1024 * 1024);
+    assert_eq!(d.test_duration_seconds, 12);
+    assert_eq!(d.server, "https://speedtest.obscenegaming.net");
+    assert_eq!(d.cipher, "chacha20");
+}
+
+#[test]
+fn test_args_every_flag() {
+    let a = parse_run(&[
+        "--download-threads",
+        "3",
+        "--upload-threads",
+        "5",
+        "-d",
+        "-u",
+        "--bytes-to-download",
+        "1000",
+        "--bytes-to-upload",
+        "2000",
+        "--test-duration-seconds",
+        "7",
+        "--format",
+        "csv",
+        "--no-header",
+        "--server",
+        "https://example.com",
+        "--cipher",
+        "aes128",
+    ]);
+    let expected = UserArgs {
+        download_threads: 3,
+        upload_threads: 5,
+        download_only: true,
+        upload_only: true,
+        bytes_to_download: 1000,
+        bytes_to_upload: 2000,
+        test_duration_seconds: 7,
+        format: Some("csv".to_string()),
+        no_header: true,
+        server: "https://example.com".to_string(),
+        cipher: "aes128".to_string(),
+    };
+    assert_eq!(a, expected);
+    let long = parse_run(&["--download-only", "--upload-only"]);
+    assert!(long.download_only && long.upload_only);
+}
+
+#[test]
+fn test_args_equals_form() {
+    let a = parse_run(&[
+        "--download-threads=4",
+        "--server=https://a.b/c?x=1",
+        "--format=json",
+    ]);
+    assert_eq!(a.download_threads, 4);
+    assert_eq!(a.server, "https://a.b/c?x=1");
+    assert_eq!(a.format.as_deref(), Some("json"));
+}
+
+#[test]
+fn test_args_help() {
+    for h in ["--help", "-h", "help"] {
+        assert_eq!(UserArgs::parse([h]), Ok(args::ParsedArgs::Help));
+    }
+    assert!(args::help_text("cf_speedtest").starts_with("Usage: cf_speedtest "));
+}
+
+#[test]
+fn test_args_errors() {
+    assert_eq!(
+        UserArgs::parse(["--bogus"]),
+        Err("Unrecognized argument: --bogus".to_string())
+    );
+    assert_eq!(
+        UserArgs::parse(["--download-threads"]),
+        Err("No value provided for option '--download-threads'.".to_string())
+    );
+    assert_eq!(
+        UserArgs::parse(["--download-threads", "abc"]),
+        Err("Error parsing option '--download-threads' with value 'abc': invalid digit found in string".to_string())
+    );
+    assert!(UserArgs::parse(["--no-header=1"]).is_err());
+    assert!(UserArgs::parse(["--upload-threads", "-1"]).is_err());
+}

@@ -802,7 +802,7 @@ fn print_csv_results(r: &SpeedtestResult, no_header: bool) {
 }
 
 fn main() {
-    let mut config: UserArgs = argh::from_env();
+    let mut config = UserArgs::from_env();
     config.validate().expect("Invalid arguments");
 
     let quiet = config.format.is_some();

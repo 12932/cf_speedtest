@@ -1,5 +1,3 @@
-use argh::FromArgs;
-
 use super::Result;
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -21,58 +19,199 @@ impl std::str::FromStr for TlsCipher {
     }
 }
 
-#[derive(FromArgs, Clone)]
 /// A speedtest CLI written in Rust
+#[derive(Clone, Debug, PartialEq)]
 pub struct UserArgs {
     /// how many download threads to use (default 8)
-    #[argh(option, default = "8")]
     pub download_threads: u32,
-
     /// how many upload threads to use (default 8)
-    #[argh(option, default = "8")]
     pub upload_threads: u32,
-
     /// when set, only run the download test
-    #[argh(switch, short = 'd')]
     pub download_only: bool,
-
     /// when set, only run the upload test
-    #[argh(switch, short = 'u')]
     pub upload_only: bool,
-
     /// the amount of bytes to download in a single request (default 100MB)
-    #[argh(option, default = "100 * 1024 * 1024")]
     pub bytes_to_download: usize,
-
     /// the amount of bytes to upload in a single request (default 50MB)
-    #[argh(option, default = "50 * 1024 * 1024")]
     pub bytes_to_upload: usize,
-
     /// how many seconds to run each upload/download test for (default 12)
-    #[argh(option, default = "12")]
     pub test_duration_seconds: u64,
-
     /// output format: json or csv (default: human-readable)
-    #[argh(option)]
     pub format: Option<String>,
-
     /// when set, omit the header row from CSV output
-    #[argh(switch)]
     pub no_header: bool,
-
-    /// base URL of the speedtest server (default https://speedtest.obscenegaming.net)
-    #[argh(
-        option,
-        default = "String::from(\"https://speedtest.obscenegaming.net\")"
-    )]
+    /// base URL of the speedtest server
     pub server: String,
-
-    /// TLS cipher: chacha20 (default, CPU-constant) or aes128 (faster on AES-NI hosts)
-    #[argh(option, default = "String::from(\"chacha20\")")]
+    /// TLS cipher: chacha20 or aes128
     pub cipher: String,
 }
 
+impl Default for UserArgs {
+    fn default() -> Self {
+        UserArgs {
+            download_threads: 8,
+            upload_threads: 8,
+            download_only: false,
+            upload_only: false,
+            bytes_to_download: 100 * 1024 * 1024,
+            bytes_to_upload: 50 * 1024 * 1024,
+            test_duration_seconds: 12,
+            format: None,
+            no_header: false,
+            server: String::from("https://speedtest.obscenegaming.net"),
+            cipher: String::from("chacha20"),
+        }
+    }
+}
+
+/// Result of parsing the command line
+#[derive(Debug, PartialEq)]
+pub enum ParsedArgs {
+    Run(UserArgs),
+    Help,
+}
+
+const HELP_OPTIONS: &str = "\
+A speedtest CLI written in Rust
+
+Options:
+  --download-threads
+                    how many download threads to use (default 8)
+  --upload-threads  how many upload threads to use (default 8)
+  -d, --download-only
+                    when set, only run the download test
+  -u, --upload-only when set, only run the upload test
+  --bytes-to-download
+                    the amount of bytes to download in a single request (default
+                    100MB)
+  --bytes-to-upload the amount of bytes to upload in a single request (default
+                    50MB)
+  --test-duration-seconds
+                    how many seconds to run each upload/download test for
+                    (default 12)
+  --format          output format: json or csv (default: human-readable)
+  --no-header       when set, omit the header row from CSV output
+  --server          base URL of the speedtest server (default
+                    https://speedtest.obscenegaming.net)
+  --cipher          TLS cipher: chacha20 (default, CPU-constant) or aes128
+                    (faster on AES-NI hosts)
+  --help, help      display usage information
+";
+
+pub fn help_text(program: &str) -> String {
+    format!(
+        "Usage: {program} [--download-threads <download-threads>] [--upload-threads <upload-threads>] \
+         [-d] [-u] [--bytes-to-download <bytes-to-download>] [--bytes-to-upload <bytes-to-upload>] \
+         [--test-duration-seconds <test-duration-seconds>] [--format <format>] [--no-header] \
+         [--server <server>] [--cipher <cipher>]\n\n{HELP_OPTIONS}"
+    )
+}
+
+fn parse_num<T: std::str::FromStr>(name: &str, value: &str) -> std::result::Result<T, String>
+where
+    T::Err: std::fmt::Display,
+{
+    value
+        .parse()
+        .map_err(|e| format!("Error parsing option '{name}' with value '{value}': {e}"))
+}
+
 impl UserArgs {
+    /// Parse command-line arguments (without the program name).
+    /// Accepts `--flag value` and `--flag=value`. Errors use argh's wording.
+    pub fn parse<I, S>(args: I) -> std::result::Result<ParsedArgs, String>
+    where
+        I: IntoIterator<Item = S>,
+        S: Into<String>,
+    {
+        let mut out = UserArgs::default();
+        let mut it = args.into_iter().map(Into::into);
+
+        while let Some(arg) = it.next() {
+            let (name, inline) = match arg.split_once('=') {
+                Some((n, v)) if n.starts_with("--") => (n.to_string(), Some(v.to_string())),
+                _ => (arg.clone(), None),
+            };
+
+            // switches take no value
+            let switch = match name.as_str() {
+                "--help" | "-h" | "help" => return Ok(ParsedArgs::Help),
+                "-d" | "--download-only" => Some(&mut out.download_only),
+                "-u" | "--upload-only" => Some(&mut out.upload_only),
+                "--no-header" => Some(&mut out.no_header),
+                _ => None,
+            };
+            if let Some(flag) = switch {
+                if inline.is_some() {
+                    return Err(format!("Unrecognized argument: {arg}"));
+                }
+                *flag = true;
+                continue;
+            }
+
+            let known = matches!(
+                name.as_str(),
+                "--download-threads"
+                    | "--upload-threads"
+                    | "--bytes-to-download"
+                    | "--bytes-to-upload"
+                    | "--test-duration-seconds"
+                    | "--format"
+                    | "--server"
+                    | "--cipher"
+            );
+            if !known {
+                return Err(format!("Unrecognized argument: {arg}"));
+            }
+
+            let value = match inline.or_else(|| it.next()) {
+                Some(v) => v,
+                None => return Err(format!("No value provided for option '{name}'.")),
+            };
+
+            match name.as_str() {
+                "--download-threads" => out.download_threads = parse_num(&name, &value)?,
+                "--upload-threads" => out.upload_threads = parse_num(&name, &value)?,
+                "--bytes-to-download" => out.bytes_to_download = parse_num(&name, &value)?,
+                "--bytes-to-upload" => out.bytes_to_upload = parse_num(&name, &value)?,
+                "--test-duration-seconds" => out.test_duration_seconds = parse_num(&name, &value)?,
+                "--format" => out.format = Some(value),
+                "--server" => out.server = value,
+                "--cipher" => out.cipher = value,
+                _ => unreachable!("checked above"),
+            }
+        }
+
+        Ok(ParsedArgs::Run(out))
+    }
+
+    /// Parse `std::env::args()`, printing help or an error and exiting where needed
+    pub fn from_env() -> UserArgs {
+        let mut argv = std::env::args();
+        let program = argv
+            .next()
+            .as_deref()
+            .and_then(|p| {
+                std::path::Path::new(p)
+                    .file_name()?
+                    .to_str()
+                    .map(String::from)
+            })
+            .unwrap_or_else(|| String::from("cf_speedtest"));
+
+        match UserArgs::parse(argv) {
+            Ok(ParsedArgs::Run(args)) => args,
+            Ok(ParsedArgs::Help) => {
+                println!("{}", help_text(&program));
+                std::process::exit(0);
+            }
+            Err(msg) => {
+                eprintln!("{msg}\n\nRun {program} --help for more information.");
+                std::process::exit(1);
+            }
+        }
+    }
+
     pub fn validate(&mut self) -> Result<()> {
         if self.download_only && self.upload_only {
             return Err(Box::new(std::io::Error::new(

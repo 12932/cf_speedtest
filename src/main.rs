@@ -24,19 +24,26 @@ static MIN_STAGGER_MS: u64 = 20;
 const DOWNLOAD_READ_BUFFER: usize = 256 * 1024;
 
 mod args;
+mod cipher_pick;
 use args::{TlsCipher, UserArgs};
 
+#[cfg(all(feature = "rustls-tls", not(feature = "tiny-tls")))]
 mod agent;
 mod http;
+#[cfg(not(all(feature = "rustls-tls", not(feature = "tiny-tls"))))]
+mod tiny_tls;
+mod tls;
 use crate::http::HttpClient;
 
 mod raw_socket;
 mod signal;
 
+mod localtime;
 mod locations;
 mod table;
 #[cfg(test)]
 mod tests;
+mod udp;
 
 type Result<T> = std::result::Result<T, Box<dyn std::error::Error>>;
 
@@ -56,6 +63,10 @@ struct PreambleData {
     server_country: String,
     latency: Duration,
     jitter: Duration,
+    /// Set in UDP mode: latency and jitter above then come from these probes
+    udp_ping: Option<udp::PingResult>,
+    /// The TLS cipher line, TCP mode only
+    tls_cipher: Option<String>,
 }
 
 struct SpeedtestResult {
@@ -72,6 +83,42 @@ struct SpeedtestResult {
     upload_median_bps: u64,
     upload_avg_bps: u64,
     upload_p90_bps: u64,
+    /// Set in UDP mode
+    udp: Option<UdpExtras>,
+    /// "tcp" or "udp"
+    protocol: &'static str,
+}
+
+/// What a UDP run adds to structured output; a direction that didn't run is None
+struct UdpExtras {
+    packet_loss_pct: f64,
+    packet_loss_up_pct: Option<f64>,
+    packet_loss_down_pct: Option<f64>,
+    download_loss_pct: Option<f64>,
+    upload_loss_pct: Option<f64>,
+}
+
+impl UdpExtras {
+    fn from(report: &udp::UdpReport) -> Self {
+        let ping = &report.ping;
+        UdpExtras {
+            packet_loss_pct: ping.loss_pct(),
+            packet_loss_up_pct: ping.up_loss_pct(),
+            packet_loss_down_pct: ping.down_loss_pct(),
+            download_loss_pct: report.download.as_ref().map(|t| t.loss_pct()),
+            upload_loss_pct: report.upload.as_ref().map(|t| t.loss_pct()),
+        }
+    }
+}
+
+/// A JSON number, or null
+fn json_num(v: Option<f64>) -> String {
+    v.map_or("null".to_string(), |v| format!("{v:.2}"))
+}
+
+/// A CSV number, or an empty field
+fn csv_num(v: Option<f64>) -> String {
+    v.map_or(String::new(), |v| format!("{v:.2}"))
 }
 
 impl SpeedtestResult {
@@ -242,9 +289,7 @@ fn get_latency_and_jitter(server: &str, cipher: TlsCipher) -> Result<(Duration, 
 }
 
 fn get_current_timestamp() -> String {
-    let now = chrono::Local::now();
-
-    format!("{} {}", now.format("%Y-%m-%d %H:%M:%S"), now.format("%Z"))
+    localtime::now_string()
 }
 
 fn upload_test(
@@ -352,14 +397,22 @@ fn download_test(
 }
 
 fn collect_preamble_data(server: &str, cipher: TlsCipher) -> PreambleData {
+    let mut preamble = collect_location(server, cipher);
+    let (latency, jitter) =
+        get_latency_and_jitter(server, cipher).expect("Couldn't get server latency");
+    preamble.latency = latency;
+    preamble.jitter = jitter;
+    preamble
+}
+
+/// Timestamp and locations from /meta, without measuring latency
+fn collect_location(server: &str, cipher: TlsCipher) -> PreambleData {
     let timestamp = get_current_timestamp();
     let (user_country, server_iata) =
         get_meta_info(server, cipher).expect("Couldn't get meta info");
     let user_country_full = locations::lookup_country(&user_country)
         .unwrap_or("UNKNOWN")
         .to_string();
-    let (latency, jitter) =
-        get_latency_and_jitter(server, cipher).expect("Couldn't get server latency");
 
     let colo_info = locations::lookup_iata(&server_iata).unwrap_or(("UNKNOWN", "UNKNOWN"));
 
@@ -374,9 +427,18 @@ fn collect_preamble_data(server: &str, cipher: TlsCipher) -> PreambleData {
         server_iata,
         server_city,
         server_country,
-        latency,
-        jitter,
+        latency: Duration::ZERO,
+        jitter: Duration::ZERO,
+        udp_ping: None,
+        tls_cipher: None,
     }
+}
+
+/// Fill latency and jitter from UDP probes, for UDP mode
+fn apply_udp_ping(preamble: &mut PreambleData, ping: udp::PingResult) {
+    preamble.latency = ping.min_rtt().unwrap_or(Duration::ZERO);
+    preamble.jitter = compute_jitter(&ping.rtts);
+    preamble.udp_ping = Some(ping);
 }
 
 fn print_preamble(data: &PreambleData) {
@@ -391,8 +453,41 @@ fn print_preamble(data: &PreambleData) {
         "{:<32} {} - {}, {}",
         "Server Location:", data.server_iata, data.server_city, data.server_country
     );
-    println!("{:<32} {}ms", "Latency (HTTP):", data.latency.as_millis());
-    println!("{:<32} {}ms\n", "Jitter (HTTP):", data.jitter.as_millis());
+    if let Some(cipher) = &data.tls_cipher {
+        println!("{:<32} {}", "TLS Cipher:", cipher);
+    }
+    match &data.udp_ping {
+        None => {
+            println!("{:<32} {}ms", "Latency (HTTP):", data.latency.as_millis());
+            println!("{:<32} {}ms\n", "Jitter (HTTP):", data.jitter.as_millis());
+        }
+        Some(ping) => {
+            if ping.received == 0 {
+                println!("{:<32} no replies", "Latency (UDP):");
+            } else {
+                println!(
+                    "{:<32} {:.1}ms",
+                    "Latency (UDP):",
+                    data.latency.as_secs_f64() * 1000.0
+                );
+            }
+            println!(
+                "{:<32} {:.1}ms",
+                "Jitter (UDP):",
+                data.jitter.as_secs_f64() * 1000.0
+            );
+            let split = match (ping.up_loss_pct(), ping.down_loss_pct()) {
+                (Some(up), Some(down)) => format!(" (up {up:.1}%, down {down:.1}%)"),
+                _ => String::new(),
+            };
+            println!(
+                "{:<32} {:.1}% of {} probes{split}\n",
+                "Packet Loss (UDP):",
+                ping.loss_pct(),
+                ping.sent
+            );
+        }
+    }
 }
 
 // Spawn a given amount of threads to run a specific test
@@ -450,7 +545,12 @@ where
     thread_handles
 }
 
-fn run_download_test(config: &UserArgs, results: Arc<Mutex<TestResults>>, quiet: bool) {
+fn run_download_test(
+    config: &UserArgs,
+    cipher: TlsCipher,
+    results: Arc<Mutex<TestResults>>,
+    quiet: bool,
+) {
     let total_downloaded_bytes_counter = Arc::new(AtomicUsize::new(0));
     let exit_signal = Arc::new(AtomicBool::new(false));
     let down_deadline = Instant::now()
@@ -460,7 +560,6 @@ fn run_download_test(config: &UserArgs, results: Arc<Mutex<TestResults>>, quiet:
         ));
 
     let server = config.server.clone();
-    let cipher = config.cipher();
     let target_test = Arc::new(
         move |bytes: usize, total: &Arc<AtomicUsize>, exit: &Arc<AtomicBool>| -> Result<()> {
             download_test(&server, cipher, bytes, total, exit)
@@ -527,7 +626,12 @@ fn run_download_test(config: &UserArgs, results: Arc<Mutex<TestResults>>, quiet:
     }
 }
 
-fn run_upload_test(config: &UserArgs, results: Arc<Mutex<TestResults>>, quiet: bool) {
+fn run_upload_test(
+    config: &UserArgs,
+    cipher: TlsCipher,
+    results: Arc<Mutex<TestResults>>,
+    quiet: bool,
+) {
     let exit_signal = Arc::new(AtomicBool::new(false));
     let total_uploaded_bytes_counter = Arc::new(AtomicUsize::new(0));
 
@@ -538,7 +642,6 @@ fn run_upload_test(config: &UserArgs, results: Arc<Mutex<TestResults>>, quiet: b
         ));
 
     let server = config.server.clone();
-    let cipher = config.cipher();
     let target_test = Arc::new(
         move |bytes: usize, total: &Arc<AtomicUsize>, exit: &Arc<AtomicBool>| -> Result<()> {
             upload_test(&server, cipher, bytes, total, exit)
@@ -635,6 +738,10 @@ fn compute_statistics(data: &mut [usize]) -> (f64, f64, usize, usize, usize, usi
 }
 
 fn print_results_table(results: &TestResults) {
+    print_results_table_for(results, "TCP");
+}
+
+fn print_results_table_for(results: &TestResults, protocol: &str) {
     let mut down_measurements = results.down_measurements.clone();
     let mut up_measurements = results.up_measurements.clone();
 
@@ -643,7 +750,7 @@ fn print_results_table(results: &TestResults) {
     let (upload_median, upload_avg, upload_p90, _, _, _) = compute_statistics(&mut up_measurements);
 
     let mut rows = vec![vec![
-        "".to_string(),
+        protocol.to_string(),
         "Median".to_string(),
         "Average".to_string(),
         "90th pctile".to_string(),
@@ -672,7 +779,11 @@ fn print_results_table(results: &TestResults) {
     print!("\n{}\n{}\n", get_current_timestamp(), table);
 }
 
-fn build_speedtest_result(preamble: &PreambleData, results: &TestResults) -> SpeedtestResult {
+fn build_speedtest_result(
+    preamble: &PreambleData,
+    results: &TestResults,
+    udp_report: Option<&udp::UdpReport>,
+) -> SpeedtestResult {
     let mut down = results.down_measurements.clone();
     let mut up = results.up_measurements.clone();
 
@@ -693,6 +804,8 @@ fn build_speedtest_result(preamble: &PreambleData, results: &TestResults) -> Spe
         upload_median_bps: up_median as u64,
         upload_avg_bps: up_avg as u64,
         upload_p90_bps: up_p90 as u64,
+        udp: udp_report.map(UdpExtras::from),
+        protocol: if udp_report.is_some() { "udp" } else { "tcp" },
     }
 }
 
@@ -700,6 +813,7 @@ fn print_json_results(r: &SpeedtestResult) {
     println!(
         r#"{{
   "version": "cf_speedtest {}",
+  "protocol": "{}",
   "timestamp": "{}",
   "server_iata": "{}",
   "server_city": "{}",
@@ -718,9 +832,10 @@ fn print_json_results(r: &SpeedtestResult) {
   "upload_p90_bps": {},
   "upload_median_mbps": {:.2},
   "upload_avg_mbps": {:.2},
-  "upload_p90_mbps": {:.2}
+  "upload_p90_mbps": {:.2}{}
 }}"#,
         env!("CARGO_PKG_VERSION"),
+        r.protocol,
         r.timestamp,
         r.server_iata,
         r.server_city,
@@ -740,18 +855,51 @@ fn print_json_results(r: &SpeedtestResult) {
         SpeedtestResult::bps_to_mbps(r.upload_median_bps),
         SpeedtestResult::bps_to_mbps(r.upload_avg_bps),
         SpeedtestResult::bps_to_mbps(r.upload_p90_bps),
+        r.udp.as_ref().map(udp_json).unwrap_or_default(),
     );
+}
+
+/// The fields a UDP run adds to the JSON output, each with its leading comma
+fn udp_json(u: &UdpExtras) -> String {
+    format!(
+        ",\n  \"packet_loss_pct\": {:.2},\n  \
+         \"packet_loss_up_pct\": {},\n  \"packet_loss_down_pct\": {},\n  \
+         \"download_loss_pct\": {},\n  \"upload_loss_pct\": {}",
+        u.packet_loss_pct,
+        json_num(u.packet_loss_up_pct),
+        json_num(u.packet_loss_down_pct),
+        json_num(u.download_loss_pct),
+        json_num(u.upload_loss_pct),
+    )
+}
+
+/// Extra CSV columns in UDP mode
+const UDP_CSV_HEADER: &str = ",packet_loss_pct,packet_loss_up_pct,packet_loss_down_pct,\
+download_loss_pct,upload_loss_pct";
+
+/// The UDP columns of a CSV row, with their leading comma
+fn udp_csv(u: &UdpExtras) -> String {
+    format!(
+        ",{:.2},{},{},{},{}",
+        u.packet_loss_pct,
+        csv_num(u.packet_loss_up_pct),
+        csv_num(u.packet_loss_down_pct),
+        csv_num(u.download_loss_pct),
+        csv_num(u.upload_loss_pct),
+    )
 }
 
 fn print_csv_results(r: &SpeedtestResult, no_header: bool) {
     if !no_header {
         println!(
-            "version,timestamp,server_iata,server_city,server_country,user_country,latency_ms,jitter_ms,download_median_bps,download_avg_bps,download_p90_bps,download_median_mbps,download_avg_mbps,download_p90_mbps,upload_median_bps,upload_avg_bps,upload_p90_bps,upload_median_mbps,upload_avg_mbps,upload_p90_mbps"
+            "version,protocol,timestamp,server_iata,server_city,server_country,user_country,latency_ms,jitter_ms,download_median_bps,download_avg_bps,download_p90_bps,download_median_mbps,download_avg_mbps,download_p90_mbps,upload_median_bps,upload_avg_bps,upload_p90_bps,upload_median_mbps,upload_avg_mbps,upload_p90_mbps{}",
+            if r.udp.is_some() { UDP_CSV_HEADER } else { "" }
         );
     }
     println!(
-        "\"cf_speedtest {}\",\"{}\",\"{}\",\"{}\",\"{}\",\"{}\",{:.2},{:.2},{},{},{},{:.2},{:.2},{:.2},{},{},{},{:.2},{:.2},{:.2}",
+        "\"cf_speedtest {}\",\"{}\",\"{}\",\"{}\",\"{}\",\"{}\",\"{}\",{:.2},{:.2},{},{},{},{:.2},{:.2},{:.2},{},{},{},{:.2},{:.2},{:.2}{}",
         env!("CARGO_PKG_VERSION"),
+        r.protocol,
         r.timestamp,
         r.server_iata,
         r.server_city,
@@ -771,7 +919,109 @@ fn print_csv_results(r: &SpeedtestResult, no_header: bool) {
         SpeedtestResult::bps_to_mbps(r.upload_median_bps),
         SpeedtestResult::bps_to_mbps(r.upload_avg_bps),
         SpeedtestResult::bps_to_mbps(r.upload_p90_bps),
+        r.udp.as_ref().map(udp_csv).unwrap_or_default(),
     );
+}
+
+/// --udp-rate in bits per second; None means find the rate automatically
+fn udp_rate_bps(explicit_mbps: Option<f64>) -> Option<u64> {
+    explicit_mbps.map(|mbps| (mbps * 1_000_000.0) as u64)
+}
+
+/// The rate for one direction: --udp-rate if given, otherwise search for it
+fn udp_target_rate(
+    test: &mut udp::UdpTest,
+    dir: udp::Direction,
+    config: &UserArgs,
+    quiet: bool,
+) -> udp::Result<(u64, Option<u64>)> {
+    if let Some(rate) = udp_rate_bps(config.udp_rate_mbps) {
+        return Ok((rate, None));
+    }
+    if !quiet {
+        let what = match dir {
+            udp::Direction::Download => "download",
+            udp::Direction::Upload => "upload",
+        };
+        println!("Finding the UDP {what} rate...");
+    }
+    test.find_rate(dir, config.udp_streams, |step| {
+        if !quiet {
+            let mbit = |bps: u64| bps as f64 / 1_000_000.0;
+            println!(
+                "  {:>8.1} Mbit/s target: {:>8.1} Mbit/s arrived, {:>5.1}% loss, {:>2} flows{}",
+                mbit(step.target_bps),
+                mbit(step.delivered_bps),
+                step.loss_pct,
+                step.flows,
+                if step.clean() {
+                    ""
+                } else if step.retrying {
+                    "  <- retrying with more flows"
+                } else {
+                    "  <- limit"
+                }
+            );
+        }
+    })
+    .map(|found| (found.rate_bps, Some(found.per_flow_bps)))
+}
+
+/// UDP mode: latency, jitter and loss from UDP probes, then UDP download and upload
+fn run_udp_mode(config: &UserArgs, quiet: bool) -> (PreambleData, TestResults, udp::UdpReport) {
+    let mut preamble = collect_location(
+        &config.server,
+        config.cipher().unwrap_or(TlsCipher::Chacha20Poly1305),
+    );
+    let fail = |e: Box<dyn std::error::Error + Send + Sync>| -> ! {
+        eprintln!("UDP test failed: {e}");
+        std::process::exit(1);
+    };
+
+    let mut test = udp::UdpTest::connect(
+        &config.udp_server,
+        Duration::from_secs(config.test_duration_seconds),
+    )
+    .unwrap_or_else(|e| fail(e));
+    let ping = test.ping().unwrap_or_else(|e| fail(e));
+    apply_udp_ping(&mut preamble, ping.clone());
+    if !quiet {
+        print_preamble(&preamble);
+    }
+
+    let mut results = TestResults::default();
+    let mut report = udp::UdpReport {
+        ping,
+        ..Default::default()
+    };
+
+    if !config.upload_only {
+        let dir = udp::Direction::Download;
+        let (rate, per_flow) =
+            udp_target_rate(&mut test, dir, config, quiet).unwrap_or_else(|e| fail(e));
+        let down = test
+            .measure(dir, rate, per_flow, config.udp_streams, quiet)
+            .unwrap_or_else(|e| fail(e));
+        results.down_measurements = down.samples.clone();
+        results.download_completed = true;
+        report.download = Some(down);
+    }
+    if !config.download_only {
+        if !quiet {
+            println!("Starting upload tests...");
+        }
+        let dir = udp::Direction::Upload;
+        let (rate, per_flow) =
+            udp_target_rate(&mut test, dir, config, quiet).unwrap_or_else(|e| fail(e));
+        let up = test
+            .measure(dir, rate, per_flow, config.udp_streams, quiet)
+            .unwrap_or_else(|e| fail(e));
+        results.up_measurements = up.samples.clone();
+        results.upload_completed = true;
+        report.upload = Some(up);
+    }
+
+    (preamble, results, report)
 }
 
 fn main() {
@@ -795,21 +1045,46 @@ fn main() {
     })
     .expect("Error setting CTRL-C handler");
 
-    // Collect preamble data (meta info, latency, jitter)
-    let preamble = collect_preamble_data(&config.server, config.cipher());
+    if config.udp {
+        let (preamble, udp_results, report) = run_udp_mode(&config, quiet);
+        match config.format.as_deref() {
+            Some("json") => print_json_results(&build_speedtest_result(
+                &preamble,
+                &udp_results,
+                Some(&report),
+            )),
+            Some("csv") => print_csv_results(
+                &build_speedtest_result(&preamble, &udp_results, Some(&report)),
+                config.no_header,
+            ),
+            _ => print_results_table_for(&udp_results, "UDP"),
+        }
+        return;
+    }
+
+    // Time the ciphers on a background thread while the probes wait on the network
+    let pick = cipher_pick::start(config.cipher(), config.download_only);
+
+    // Collect preamble data (meta info, latency, jitter). The probes are a few small
+    // requests, so their cipher does not matter: use the fixed one, else ChaCha20.
+    let probe_cipher = config.cipher().unwrap_or(TlsCipher::Chacha20Poly1305);
+    let mut preamble = collect_preamble_data(&config.server, probe_cipher);
+    let pick = pick.join().expect("cipher benchmark thread panicked");
+    preamble.tls_cipher = Some(cipher_pick::describe(&pick));
+    let cipher = pick.cipher;
     if !quiet {
         print_preamble(&preamble);
     }
 
     if !config.upload_only {
-        run_download_test(&config, Arc::clone(&results), quiet);
+        run_download_test(&config, cipher, Arc::clone(&results), quiet);
     }
 
     if !config.download_only {
         if !quiet {
             println!("Starting upload tests...");
         }
-        run_upload_test(&config, Arc::clone(&results), quiet);
+        run_upload_test(&config, cipher, Arc::clone(&results), quiet);
     }
 
     // Output final results
@@ -819,11 +1094,11 @@ fn main() {
 
     match config.format.as_deref() {
         Some("json") => {
-            let result = build_speedtest_result(&preamble, &final_results);
+            let result = build_speedtest_result(&preamble, &final_results, None);
             print_json_results(&result);
         }
         Some("csv") => {
-            let result = build_speedtest_result(&preamble, &final_results);
+            let result = build_speedtest_result(&preamble, &final_results, None);
             print_csv_results(&result, config.no_header);
         }
         _ => {

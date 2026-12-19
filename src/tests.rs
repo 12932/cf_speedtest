@@ -282,6 +282,8 @@ fn make_test_speedtest_result() -> SpeedtestResult {
         upload_median_bps: 2_000_000,
         upload_avg_bps: 1_900_000,
         upload_p90_bps: 2_200_000,
+        udp: None,
+        protocol: "tcp",
     }
 }
 
@@ -295,6 +297,8 @@ fn test_build_speedtest_result() {
         server_country: "Australia".to_string(),
         latency: Duration::from_millis(12),
         jitter: Duration::from_micros(1560),
+        udp_ping: None,
+        tls_cipher: None,
     };
 
     let test_results = TestResults {
@@ -304,9 +308,10 @@ fn test_build_speedtest_result() {
         upload_completed: true,
     };
 
-    let result = build_speedtest_result(&preamble, &test_results);
+    let result = build_speedtest_result(&preamble, &test_results, None);
 
     assert_eq!(result.server_iata, "PER");
+    assert_eq!(result.protocol, "tcp");
     assert_eq!(result.user_country, "Australia");
     assert!(result.latency_ms > 0.0);
     assert!(result.download_median_bps > 0);
@@ -414,6 +419,7 @@ fn test_format_validation() {
         no_header: false,
         server: "https://speed.cloudflare.com".to_string(),
         cipher: "chacha20".to_string(),
+        ..UserArgs::default()
     };
     assert!(args.validate().is_ok());
 
@@ -450,6 +456,7 @@ fn test_format_case_insensitive() {
         no_header: false,
         server: "https://speed.cloudflare.com".to_string(),
         cipher: "chacha20".to_string(),
+        ..UserArgs::default()
     };
     assert!(args.validate().is_ok());
     assert_eq!(args.format.as_deref(), Some("json"));
@@ -479,7 +486,7 @@ fn test_args_defaults() {
     assert_eq!(d.bytes_to_upload, 50 * 1024 * 1024);
     assert_eq!(d.test_duration_seconds, 12);
     assert_eq!(d.server, "https://speedtest.obscenegaming.net");
-    assert_eq!(d.cipher, "chacha20");
+    assert_eq!(d.cipher, "auto");
 }
 
 #[test]
@@ -517,6 +524,7 @@ fn test_args_every_flag() {
         no_header: true,
         server: "https://example.com".to_string(),
         cipher: "aes128".to_string(),
+        ..UserArgs::default()
     };
     assert_eq!(a, expected);
     let long = parse_run(&["--download-only", "--upload-only"]);
@@ -559,4 +567,312 @@ fn test_args_errors() {
     );
     assert!(UserArgs::parse(["--no-header=1"]).is_err());
     assert!(UserArgs::parse(["--upload-threads", "-1"]).is_err());
+}
+
+#[test]
+fn test_args_udp_flags() {
+    let d = UserArgs::default();
+    assert!(!d.udp);
+    assert_eq!(d.udp_server, "speedtest-udp.obscenegaming.net:443");
+    assert_eq!(d.udp_streams, None);
+    assert_eq!(d.udp_rate_mbps, None);
+
+    let a = parse_run(&[
+        "--udp",
+        "--udp-server",
+        "127.0.0.1:9443",
+        "--udp-streams=2",
+        "--udp-rate",
+        "12.5",
+    ]);
+    assert!(a.udp);
+    assert_eq!(a.udp_server, "127.0.0.1:9443");
+    assert_eq!(a.udp_streams, Some(2));
+    assert_eq!(a.udp_rate_mbps, Some(12.5));
+
+    assert!(UserArgs::parse(["--udp=1"]).is_err());
+    assert!(UserArgs::parse(["--udp-only"]).is_err());
+    for bad in [
+        &["--udp-streams", "0"][..],
+        &["--udp-streams", "65"][..],
+        &["--udp-rate", "0"][..],
+        &["--udp-rate", "-3"][..],
+        &["--udp-rate", "NaN"][..],
+        &["--udp-server", "no-port.example.com"][..],
+    ] {
+        let mut a = parse_run(bad);
+        assert!(a.validate().is_err(), "{bad:?} should fail validation");
+    }
+}
+
+#[test]
+fn test_udp_rate_defaults() {
+    assert_eq!(udp_rate_bps(Some(10.0)), Some(10_000_000));
+    assert_eq!(udp_rate_bps(None), None);
+}
+
+fn make_udp_report() -> udp::UdpReport {
+    udp::UdpReport {
+        ping: udp::PingResult {
+            sent: 50,
+            received: 48,
+            server_received: Some(49),
+            rtts: vec![Duration::from_millis(12); 48],
+        },
+        download: Some(udp::UdpThroughput {
+            samples: vec![1_000_000, 1_000_000, 1_000_000],
+            packets_sent: 1000,
+            packets_received: 990,
+            reordered: 0,
+            sent_estimated: false,
+        }),
+        upload: None,
+    }
+}
+
+#[test]
+fn test_udp_preamble_uses_probes() {
+    let mut preamble = PreambleData {
+        timestamp: String::new(),
+        user_country_full: String::new(),
+        server_iata: String::new(),
+        server_city: String::new(),
+        server_country: String::new(),
+        latency: Duration::ZERO,
+        jitter: Duration::ZERO,
+        udp_ping: None,
+        tls_cipher: None,
+    };
+    let report = make_udp_report();
+    apply_udp_ping(&mut preamble, report.ping.clone());
+    assert_eq!(preamble.latency, Duration::from_millis(12));
+    assert_eq!(preamble.jitter, Duration::ZERO);
+    assert!(preamble.udp_ping.is_some());
+
+    // structured output takes latency and throughput from the UDP run
+    let results = TestResults {
+        down_measurements: report.download.as_ref().unwrap().samples.clone(),
+        ..Default::default()
+    };
+    let r = build_speedtest_result(&preamble, &results, Some(&report));
+    assert_eq!(r.latency_ms, 12.0);
+    assert_eq!(r.protocol, "udp");
+    assert_eq!(r.download_median_bps, 1_000_000);
+    let u = r.udp.as_ref().unwrap();
+    assert!((u.packet_loss_pct - 4.0).abs() < 1e-9);
+    assert!((u.packet_loss_up_pct.unwrap() - 2.0).abs() < 1e-9);
+    assert!((u.packet_loss_down_pct.unwrap() - 100.0 / 49.0).abs() < 1e-9);
+    assert!((u.download_loss_pct.unwrap() - 1.0).abs() < 1e-9);
+    assert!(u.upload_loss_pct.is_none());
+}
+
+#[test]
+fn test_udp_json_and_csv() {
+    let u = UdpExtras::from(&make_udp_report());
+    let json = udp_json(&u);
+    assert!(json.starts_with(",\n  \"packet_loss_pct\": 4.00"));
+    assert!(json.contains("\"upload_loss_pct\": null"));
+
+    // header and row add the same number of columns
+    let csv = udp_csv(&u);
+    assert_eq!(
+        csv.matches(',').count(),
+        UDP_CSV_HEADER.matches(',').count()
+    );
+    assert!(csv.starts_with(",4.00,"));
+    assert!(
+        csv.ends_with(','),
+        "missing upload leaves an empty column: {csv}"
+    );
+}
+
+fn step(target_mbps: u64, delivered_mbps: u64, loss_pct: f64) -> udp::SearchStep {
+    udp::SearchStep {
+        target_bps: target_mbps * 1_000_000,
+        delivered_bps: delivered_mbps * 1_000_000,
+        loss_pct,
+        flows: 1,
+        retrying: false,
+    }
+}
+
+#[test]
+fn test_udp_search_step_clean() {
+    assert!(step(100, 99, 0.0).clean());
+    assert!(!step(100, 99, 2.0).clean(), "too much loss");
+    assert!(
+        !step(100, 80, 0.0).clean(),
+        "most of the target never arrived"
+    );
+}
+
+#[test]
+fn test_udp_rate_from_steps() {
+    // the path topped out near 250: the first unclean step shows what it carried
+    let steps = [
+        step(10, 10, 0.0),
+        step(20, 20, 0.0),
+        step(40, 40, 0.0),
+        step(80, 80, 0.0),
+        step(160, 159, 0.1),
+        step(320, 250, 22.0),
+    ];
+    assert_eq!(udp::rate_from_steps(&steps), 225_000_000);
+
+    // never worse than the best clean target
+    let steps = [step(160, 160, 0.0), step(320, 100, 60.0)];
+    assert_eq!(udp::rate_from_steps(&steps), 160_000_000);
+
+    // no limit found before the ceiling: use the last target
+    let steps = [step(10, 10, 0.0), step(20, 20, 0.0)];
+    assert_eq!(udp::rate_from_steps(&steps), 20_000_000);
+}
+
+#[test]
+fn test_udp_flows_for() {
+    assert_eq!(udp::flows_for(10_000_000, 40_000_000, None), 1);
+    assert_eq!(udp::flows_for(40_000_000, 40_000_000, None), 1);
+    assert_eq!(udp::flows_for(41_000_000, 40_000_000, None), 2);
+    assert_eq!(udp::flows_for(20_000_000, 8_000_000, None), 3);
+    assert_eq!(
+        udp::flows_for(100_000_000_000, 40_000_000, None),
+        udp::MAX_FLOWS
+    );
+    assert_eq!(udp::flows_for(1_000_000_000, 40_000_000, Some(3)), 3);
+}
+
+#[test]
+fn test_localtime_civil_round_trip() {
+    use crate::localtime::{civil_from_days, days_from_civil};
+    assert_eq!(civil_from_days(0), (1970, 1, 1));
+    assert_eq!(days_from_civil(1970, 1, 1), 0);
+    assert_eq!(civil_from_days(-1), (1969, 12, 31));
+    assert_eq!(days_from_civil(2000, 2, 29), 11_016);
+    assert_eq!(civil_from_days(19_782), (2024, 2, 29));
+    assert_eq!(civil_from_days(24_855), (2038, 1, 19));
+    assert_eq!(days_from_civil(1900, 3, 1), -25_508);
+    // every day from 1600 to 2400
+    for z in -135_140..157_000 {
+        let (y, m, d) = civil_from_days(z);
+        assert_eq!(days_from_civil(y, m, d), z, "{y}-{m}-{d}");
+    }
+}
+
+#[test]
+fn test_localtime_format() {
+    use crate::localtime::format_timestamp;
+    assert_eq!(format_timestamp(0, 0), "1970-01-01 00:00:00 +00:00");
+    // 2026-12-19 10:33:23 at +11:00
+    assert_eq!(
+        format_timestamp(1_797_676_403, 39_600),
+        "2026-12-19 10:33:23 +11:00"
+    );
+    assert_eq!(format_timestamp(-1, -12_600), "1969-12-31 23:59:59 -03:30");
+    assert_eq!(
+        format_timestamp(1_709_164_800 + 86_399, 20_700),
+        "2024-02-29 23:59:59 +05:45"
+    );
+}
+
+#[test]
+fn test_localtime_now_is_sane() {
+    let (local, offset) = crate::localtime::now();
+    let utc = std::time::SystemTime::now()
+        .duration_since(std::time::UNIX_EPOCH)
+        .unwrap()
+        .as_secs() as i64;
+    // every zone in use today is a multiple of 15 minutes and within -12:00..=+14:00
+    assert_eq!(offset % 900, 0, "offset {offset}");
+    assert!(
+        (-12 * 3600..=14 * 3600).contains(&offset),
+        "offset {offset}"
+    );
+    assert!((local - offset - utc).abs() <= 2);
+    let s = crate::localtime::now_string();
+    assert_eq!(s.len(), "2026-12-19 10:33:23 +11:00".len(), "{s}");
+    println!("now: {s}");
+}
+
+#[test]
+fn test_cipher_auto_args() {
+    let mut args = UserArgs::default();
+    assert_eq!(args.cipher, "auto");
+    assert_eq!(args.cipher(), None);
+    assert!(args.validate().is_ok());
+    let mut fixed = UserArgs::default();
+    fixed.cipher = "chacha20".into();
+    assert!(fixed.validate().is_ok());
+    assert_eq!(fixed.cipher(), Some(TlsCipher::Chacha20Poly1305));
+    fixed.cipher = "AUTO".into();
+    assert_eq!(fixed.cipher(), None);
+    fixed.cipher = "rot13".into();
+    assert!(fixed.validate().is_err());
+}
+
+#[test]
+fn test_cipher_choose_and_describe() {
+    use crate::cipher_pick::{Pick, Reason, choose, describe};
+    assert_eq!(choose(1.0, Some(2.0)), TlsCipher::Aes128Gcm);
+    assert_eq!(choose(2.0, Some(1.0)), TlsCipher::Chacha20Poly1305);
+    assert_eq!(choose(2.0, None), TlsCipher::Chacha20Poly1305);
+    let measured = Pick {
+        cipher: TlsCipher::Aes128Gcm,
+        reason: Reason::Measured {
+            chacha: 437.5e6,
+            aes: Some(1225e6),
+        },
+    };
+    assert_eq!(
+        describe(&measured),
+        "AES-128-GCM (auto: AES 9.8 vs ChaCha20 3.5 Gbit/s per core)"
+    );
+    let fixed = Pick {
+        cipher: TlsCipher::Chacha20Poly1305,
+        reason: Reason::Fixed,
+    };
+    assert_eq!(describe(&fixed), "ChaCha20-Poly1305 (--cipher)");
+}
+
+#[test]
+fn test_cipher_pick_fixed_and_download_only() {
+    use crate::cipher_pick::{Reason, start};
+    let p = start(Some(TlsCipher::Aes128Gcm), false).join().unwrap();
+    assert_eq!((p.cipher, p.reason), (TlsCipher::Aes128Gcm, Reason::Fixed));
+    let p = start(None, true).join().unwrap();
+    assert_eq!(p.reason, Reason::DownloadOnly);
+}
+
+#[test]
+fn test_cipher_pick_benchmark_is_quick() {
+    let t = Instant::now();
+    let p = crate::cipher_pick::start(None, false).join().unwrap();
+    // 8 ms of work; generous headroom for a loaded debug-build test machine
+    assert!(t.elapsed() < Duration::from_millis(200), "{:?}", t.elapsed());
+    assert!(matches!(p.reason, crate::cipher_pick::Reason::Measured { .. }));
+    println!("{}", crate::cipher_pick::describe(&p));
+}
+
+/// How stable the 8 ms decision is. Run with:
+/// cargo test --release cipher_pick_stability -- --ignored --nocapture
+#[test]
+#[ignore]
+fn cipher_pick_stability() {
+    let mut aes_wins = 0;
+    let (mut lo, mut hi) = (f64::MAX, 0f64);
+    let runs = 200;
+    let t = Instant::now();
+    for _ in 0..runs {
+        let p = crate::cipher_pick::start(None, false).join().unwrap();
+        if p.cipher == TlsCipher::Aes128Gcm {
+            aes_wins += 1;
+        }
+        if let crate::cipher_pick::Reason::Measured { chacha, aes: Some(aes) } = p.reason {
+            lo = lo.min(aes / chacha);
+            hi = hi.max(aes / chacha);
+        }
+    }
+    println!(
+        "AES picked {aes_wins}/{runs}; AES/ChaCha ratio {lo:.2}..{hi:.2}; {:.1} ms per pick",
+        t.elapsed().as_secs_f64() * 1000.0 / runs as f64
+    );
 }

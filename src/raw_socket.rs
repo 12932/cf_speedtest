@@ -5,7 +5,7 @@ use crate::args::TlsCipher;
 use crate::http::{TlsStream, split_url, tls_connect};
 
 pub struct RawDownloadConnection {
-    // Keep the TLS session alive, but read encrypted bytes straight from `stream.sock`
+    // Keep the TLS session alive, but read encrypted bytes straight from its socket
     stream: TlsStream,
 }
 
@@ -43,6 +43,6 @@ impl RawDownloadConnection {
     pub fn read_encrypted_bytes(&mut self, buf: &mut [u8]) -> std::io::Result<usize> {
         // Read directly from TCP socket, getting encrypted TLS records
         // This is the raw wire data including TLS record headers, encrypted payload, and MAC tags
-        self.stream.sock.read(buf)
+        self.stream.tcp().read(buf)
     }
 }

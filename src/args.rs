@@ -13,7 +13,7 @@ impl std::str::FromStr for TlsCipher {
             "chacha20" | "chacha20poly1305" => Ok(TlsCipher::Chacha20Poly1305),
             "aes128" | "aes128gcm" => Ok(TlsCipher::Aes128Gcm),
             other => Err(format!(
-                "unknown cipher '{other}' (valid: chacha20, aes128)"
+                "unknown cipher '{other}' (valid: auto, chacha20, aes128)"
             )),
         }
     }
@@ -42,8 +42,16 @@ pub struct UserArgs {
     pub no_header: bool,
     /// base URL of the speedtest server
     pub server: String,
-    /// TLS cipher: chacha20 or aes128
+    /// TLS cipher: auto, chacha20 or aes128
     pub cipher: String,
+    /// when set, run the speed test over UDP instead of TCP
+    pub udp: bool,
+    /// host:port of the UDP test server
+    pub udp_server: String,
+    /// how many UDP flows to use (default: more as the rate rises)
+    pub udp_streams: Option<u32>,
+    /// UDP target rate in Mbit/s for both directions (default: found automatically)
+    pub udp_rate_mbps: Option<f64>,
 }
 
 impl Default for UserArgs {
@@ -59,7 +67,11 @@ impl Default for UserArgs {
             format: None,
             no_header: false,
             server: String::from("https://speedtest.obscenegaming.net"),
-            cipher: String::from("chacha20"),
+            cipher: String::from("auto"),
+            udp: false,
+            udp_server: String::from("speedtest-udp.obscenegaming.net:443"),
+            udp_streams: None,
+            udp_rate_mbps: None,
         }
     }
 }
@@ -93,8 +105,15 @@ Options:
   --no-header       when set, omit the header row from CSV output
   --server          base URL of the speedtest server (default
                     https://speedtest.obscenegaming.net)
-  --cipher          TLS cipher: chacha20 (default, CPU-constant) or aes128
-                    (faster on AES-NI hosts)
+  --cipher          TLS cipher: auto (default: times both on this CPU at
+                    startup and uses the faster), chacha20 or aes128
+  --udp             run the speed test over UDP instead of TCP: latency,
+                    jitter, packet loss, download and upload (beta)
+  --udp-server      host:port of the UDP test server (default
+                    speedtest-udp.obscenegaming.net:443)
+  --udp-streams     how many UDP flows to use (default: more as the rate rises)
+  --udp-rate        UDP target rate in Mbit/s for both directions (default:
+                    found automatically)
   --help, help      display usage information
 ";
 
@@ -103,7 +122,9 @@ pub fn help_text(program: &str) -> String {
         "Usage: {program} [--download-threads <download-threads>] [--upload-threads <upload-threads>] \
          [-d] [-u] [--bytes-to-download <bytes-to-download>] [--bytes-to-upload <bytes-to-upload>] \
          [--test-duration-seconds <test-duration-seconds>] [--format <format>] [--no-header] \
-         [--server <server>] [--cipher <cipher>]\n\n{HELP_OPTIONS}"
+         [--server <server>] [--cipher <cipher>] [--udp] \
+         [--udp-server <udp-server>] [--udp-streams <udp-streams>] [--udp-rate <udp-rate>]\
+         \n\n{HELP_OPTIONS}"
     )
 }
 
@@ -139,6 +160,7 @@ impl UserArgs {
                 "-d" | "--download-only" => Some(&mut out.download_only),
                 "-u" | "--upload-only" => Some(&mut out.upload_only),
                 "--no-header" => Some(&mut out.no_header),
+                "--udp" => Some(&mut out.udp),
                 _ => None,
             };
             if let Some(flag) = switch {
@@ -159,6 +181,9 @@ impl UserArgs {
                     | "--format"
                     | "--server"
                     | "--cipher"
+                    | "--udp-server"
+                    | "--udp-streams"
+                    | "--udp-rate"
             );
             if !known {
                 return Err(format!("Unrecognized argument: {arg}"));
@@ -178,6 +203,9 @@ impl UserArgs {
                 "--format" => out.format = Some(value),
                 "--server" => out.server = value,
                 "--cipher" => out.cipher = value,
+                "--udp-server" => out.udp_server = value,
+                "--udp-streams" => out.udp_streams = Some(parse_num(&name, &value)?),
+                "--udp-rate" => out.udp_rate_mbps = Some(parse_num(&name, &value)?),
                 _ => unreachable!("checked above"),
             }
         }
@@ -238,18 +266,53 @@ impl UserArgs {
         }
         self.server = trimmed.to_string();
 
-        // validate the cipher string parses (we still re-parse on demand via cipher())
-        if let Err(msg) = self.cipher.parse::<TlsCipher>() {
+        if self.udp_streams.is_some_and(|n| n == 0 || n > 64) {
             return Err(Box::new(std::io::Error::new(
                 std::io::ErrorKind::InvalidInput,
-                msg,
+                "--udp-streams must be between 1 and 64",
+            )));
+        }
+        if let Some(rate) = self.udp_rate_mbps
+            && !(rate.is_finite() && rate > 0.0)
+        {
+            return Err(Box::new(std::io::Error::new(
+                std::io::ErrorKind::InvalidInput,
+                "--udp-rate must be a positive number of Mbit/s",
+            )));
+        }
+        if !self.udp_server.contains(':') {
+            return Err(Box::new(std::io::Error::new(
+                std::io::ErrorKind::InvalidInput,
+                "--udp-server must be host:port",
+            )));
+        }
+
+        // validate the cipher string parses (we still re-parse on demand via cipher())
+        let cipher = match self.cipher.parse::<TlsCipher>() {
+            _ if self.cipher.eq_ignore_ascii_case("auto") => return Ok(()),
+            Ok(c) => c,
+            Err(msg) => {
+                return Err(Box::new(std::io::Error::new(
+                    std::io::ErrorKind::InvalidInput,
+                    msg,
+                )));
+            }
+        };
+        if !crate::tls::supports(cipher) {
+            return Err(Box::new(std::io::Error::new(
+                std::io::ErrorKind::InvalidInput,
+                "--cipher aes128 needs a CPU with AES instructions in this tiny-tls build; use --cipher chacha20",
             )));
         }
         Ok(())
     }
 
-    pub fn cipher(&self) -> TlsCipher {
+    /// The --cipher choice, or None for auto
+    pub fn cipher(&self) -> Option<TlsCipher> {
+        if self.cipher.eq_ignore_ascii_case("auto") {
+            return None;
+        }
         // validate() guarantees this parses
-        self.cipher.parse().expect("cipher validated")
+        Some(self.cipher.parse().expect("cipher validated"))
     }
 }

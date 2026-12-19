@@ -1,16 +1,14 @@
-//! Minimal HTTP/1.1 client over rustls: just enough for the speedtest's
+//! Minimal HTTP/1.1 client over TLS (rustls or tiny_tls, see tls.rs): just enough for the speedtest's
 //! GET /meta, GET /cdn-cgi/trace and chunked POST /__up requests.
 
-use rustls::{ClientConfig, ClientConnection, RootCertStore, StreamOwned};
 use std::io::{self, BufRead, BufReader, Read, Write};
 use std::net::{TcpStream, ToSocketAddrs};
-use std::sync::Arc;
 use std::time::Duration;
 
 use crate::args::TlsCipher;
 use crate::{CONNECT_TIMEOUT_MILLIS, OUR_USER_AGENT};
 
-pub type TlsStream = StreamOwned<ClientConnection, TcpStream>;
+pub use crate::tls::TlsStream;
 
 /// Size of each chunk written for a streamed request body. Matches the
 /// maximum TLS record size: larger chunks gain nothing, and since upload
@@ -50,8 +48,7 @@ pub fn split_url(url: &str) -> io::Result<(&str, u16, &str)> {
     Ok((host, port, path))
 }
 
-/// Open a TCP connection and wrap it in a rustls client stream using the
-/// requested cipher. The TLS handshake completes on first read or write.
+/// Open a TCP connection and start TLS on it using the requested cipher
 pub fn tls_connect(host: &str, port: u16, cipher: TlsCipher) -> io::Result<TlsStream> {
     let timeout = Duration::from_millis(CONNECT_TIMEOUT_MILLIS);
 
@@ -78,21 +75,7 @@ pub fn tls_connect(host: &str, port: u16, cipher: TlsCipher) -> io::Result<TlsSt
     tcp.set_write_timeout(Some(timeout))?;
     tcp.set_nodelay(true)?;
 
-    let mut root_store = RootCertStore::empty();
-    root_store.roots = webpki_roots::TLS_SERVER_ROOTS.to_vec();
-
-    let config =
-        ClientConfig::builder_with_provider(Arc::new(crate::agent::crypto_provider_for(cipher)))
-            .with_safe_default_protocol_versions()
-            .map_err(io::Error::other)?
-            .with_root_certificates(root_store)
-            .with_no_client_auth();
-
-    let server_name = rustls::pki_types::ServerName::try_from(host.to_string())
-        .map_err(|_| invalid_input("Invalid server name"))?;
-    let conn = ClientConnection::new(Arc::new(config), server_name).map_err(io::Error::other)?;
-
-    Ok(StreamOwned::new(conn, tcp))
+    crate::tls::connect(tcp, host, cipher)
 }
 
 /// A keep-alive HTTP/1.1 connection to one host. Reconnects on the next

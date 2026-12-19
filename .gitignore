@@ -1,2 +1,5 @@
 /target
 .vscode
+/server/node_modules
+/server/.cloudflare
+/server/dist

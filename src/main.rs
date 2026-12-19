@@ -993,8 +993,10 @@ fn udp_target_rate(
                 step.flows,
                 if step.clean() {
                     ""
-                } else if step.retrying {
+                } else if step.retry == udp::Retry::MoreFlows {
                     "  <- retrying with more flows"
+                } else if step.retry == udp::Retry::SameFlows {
+                    "  <- checking again"
                 } else {
                     "  <- limit"
                 }
@@ -1005,7 +1007,11 @@ fn udp_target_rate(
 }
 
 /// UDP mode: latency, jitter and loss from UDP probes, then UDP download and upload
-fn run_udp_mode(config: &UserArgs, quiet: bool) -> (PreambleData, TestResults, udp::UdpReport) {
+fn run_udp_mode(
+    config: &UserArgs,
+    quiet: bool,
+    shared: &Arc<Mutex<TestResults>>,
+) -> (PreambleData, TestResults, udp::UdpReport) {
     let mut preamble = collect_location(
         &config.server,
         config.cipher().unwrap_or(TlsCipher::Chacha20Poly1305),
@@ -1036,11 +1042,20 @@ fn run_udp_mode(config: &UserArgs, quiet: bool) -> (PreambleData, TestResults, u
         let dir = udp::Direction::Download;
         let (rate, per_flow) =
             udp_target_rate(&mut test, dir, config, quiet).unwrap_or_else(|e| fail(e));
+        // each printed second also goes to the shared results, for a Ctrl-C
+        let live = Arc::clone(shared);
+        test.on_sample = Some(Arc::new(move |s| {
+            publish(&live, |r| r.down_measurements.push(s));
+        }));
         let down = test
             .measure(dir, rate, per_flow, config.udp_streams, quiet)
             .unwrap_or_else(|e| fail(e));
         results.down_measurements = down.samples.clone();
         results.download_completed = true;
+        publish(shared, |r| {
+            r.down_measurements = down.samples.clone();
+            r.download_completed = true;
+        });
         report.download = Some(down);
     }
     if !config.download_only {
@@ -1050,11 +1065,20 @@ fn run_udp_mode(config: &UserArgs, quiet: bool) -> (PreambleData, TestResults, u
         let dir = udp::Direction::Upload;
         let (rate, per_flow) =
             udp_target_rate(&mut test, dir, config, quiet).unwrap_or_else(|e| fail(e));
+        let live = Arc::clone(shared);
+        test.on_sample = Some(Arc::new(move |s| {
+            publish(&live, |r| r.up_measurements.push(s));
+        }));
         let up = test
             .measure(dir, rate, per_flow, config.udp_streams, quiet)
             .unwrap_or_else(|e| fail(e));
         results.up_measurements = up.samples.clone();
         results.upload_completed = true;
+        // the server's count of what arrived replaces the live send-side samples
+        publish(shared, |r| {
+            r.up_measurements = up.samples.clone();
+            r.upload_completed = true;
+        });
         report.upload = Some(up);
     }
 
@@ -1069,13 +1093,14 @@ fn main() {
 
     let results = Arc::new(Mutex::new(TestResults::default()));
     let results_clone = Arc::clone(&results);
+    let protocol = if config.udp { "UDP" } else { "TCP" };
 
     // Set up CTRL-C handler
     signal::install(move || {
         if !quiet {
             println!("\n\nReceived CTRL-C, printing current results...");
             if let Ok(current_results) = results_clone.lock() {
-                print_results_table(&current_results);
+                print_results_table_for(&current_results, protocol);
             }
         }
         std::process::exit(0);
@@ -1083,7 +1108,7 @@ fn main() {
     .expect("Error setting CTRL-C handler");
 
     if config.udp {
-        let (preamble, udp_results, report) = run_udp_mode(&config, quiet);
+        let (preamble, udp_results, report) = run_udp_mode(&config, quiet, &results);
         match config.format.as_deref() {
             Some("json") => print_json_results(&build_speedtest_result(
                 &preamble,
@@ -1155,5 +1180,12 @@ fn join_with_grace<T>(handles: Vec<std::thread::JoinHandle<T>>) {
             // a panicked test thread has already printed its message
             let _ = handle.join();
         }
+    }
+}
+
+/// Update the shared results that a Ctrl-C prints
+fn publish(shared: &Mutex<TestResults>, update: impl FnOnce(&mut TestResults)) {
+    if let Ok(mut r) = shared.lock() {
+        update(&mut r);
     }
 }

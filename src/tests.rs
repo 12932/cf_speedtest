@@ -690,7 +690,7 @@ fn step(target_mbps: u64, delivered_mbps: u64, loss_pct: f64) -> udp::SearchStep
         delivered_bps: delivered_mbps * 1_000_000,
         loss_pct,
         flows: 1,
-        retrying: false,
+        retry: udp::Retry::No,
     }
 }
 
@@ -869,4 +869,18 @@ fn cipher_pick_stability() {
         "AES picked {aes_wins}/{runs}; AES/ChaCha ratio {lo:.2}..{hi:.2}; {:.1} ms per pick",
         t.elapsed().as_secs_f64() * 1000.0 / runs as f64
     );
+}
+
+#[test]
+fn test_udp_next_retry() {
+    use udp::{Retry, next_retry};
+    // the first unclean step always gets a re-check, so one burst of loss can't end the search
+    assert_eq!(next_retry(0, false, true), Retry::SameFlows);
+    assert_eq!(next_retry(0, true, true), Retry::MoreFlows);
+    // after that, only while adding flows keeps helping
+    assert_eq!(next_retry(1, true, true), Retry::MoreFlows);
+    assert_eq!(next_retry(1, true, false), Retry::No);
+    assert_eq!(next_retry(1, false, true), Retry::No);
+    // and never more than three times per target
+    assert_eq!(next_retry(3, true, true), Retry::No);
 }

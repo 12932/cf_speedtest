@@ -549,6 +549,7 @@ fn sample_until_done<T>(
     counter: &AtomicUsize,
     handles: &[std::thread::JoinHandle<T>],
     quiet: bool,
+    on_sample: Option<&(dyn Fn(usize) + Send + Sync)>,
 ) -> Vec<usize> {
     let mut samples = vec![];
     let mut last = 0usize;
@@ -564,6 +565,9 @@ fn sample_until_done<T>(
         let diff = now.saturating_sub(last);
         last = now;
         samples.push(diff);
+        if let Some(f) = on_sample {
+            f(diff);
+        }
         if !quiet {
             let (bytes, bits) = crate::get_appropriate_byte_unit(diff as u64);
             println!("{label:<10}{bits:>12}it/s       ({bytes:>10}/s)");
@@ -630,8 +634,36 @@ pub struct SearchStep {
     pub delivered_bps: u64,
     pub loss_pct: f64,
     pub flows: usize,
-    /// Not clean, but it will be tried again with more flows
-    pub retrying: bool,
+    /// Not clean, but its target will be run again
+    pub retry: Retry,
+}
+
+/// Whether an unclean step's target is run again, and how
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum Retry {
+    No,
+    /// Same flows: a single second of loss is often just a burst
+    SameFlows,
+    /// Loss may come from asking too much of each flow
+    MoreFlows,
+}
+
+/// Most times one target is run again before it counts as the limit
+const MAX_RETRIES_PER_TARGET: u32 = 3;
+
+/// Decide whether to run an unclean step's target again. Every target gets one
+/// re-check, so a burst of loss cannot end the search; after that, only while
+/// adding flows keeps helping.
+pub fn next_retry(retries_so_far: u32, more_flows_possible: bool, flows_helped: bool) -> Retry {
+    if retries_so_far >= MAX_RETRIES_PER_TARGET {
+        Retry::No
+    } else if more_flows_possible && flows_helped {
+        Retry::MoreFlows
+    } else if retries_so_far == 0 {
+        Retry::SameFlows
+    } else {
+        Retry::No
+    }
 }
 
 impl SearchStep {
@@ -671,6 +703,9 @@ pub struct UdpTest {
     exit: Arc<AtomicBool>,
     /// Open new flows before the next test, instead of reusing old ones
     fresh_flows: bool,
+    /// Called with each per-second sample of a full test (not the rate search),
+    /// as it is printed, so a Ctrl-C can show the results so far
+    pub on_sample: Option<Arc<dyn Fn(usize) + Send + Sync>>,
 }
 
 impl UdpTest {
@@ -687,6 +722,7 @@ impl UdpTest {
             next_id: (pseudo_random_u64() as u32) & 0x7fff_ffff,
             exit: Arc::new(AtomicBool::new(false)),
             fresh_flows: false,
+            on_sample: None,
         })
     }
 
@@ -748,6 +784,8 @@ impl UdpTest {
     ) -> Result<UdpThroughput> {
         let per_flow = per_stream_kbps(rate_bps, flows as u32, &self.limits);
         let counter = Arc::new(AtomicUsize::new(0));
+        // only full tests (which print, so have a label) report their samples
+        let on_sample = label.and(self.on_sample.clone());
         let base_id = self.next_id;
         self.next_id = self.next_id.wrapping_add(flows as u32);
 
@@ -765,8 +803,13 @@ impl UdpTest {
                         })
                     })
                     .collect();
-                let samples =
-                    sample_until_done(label.unwrap_or(""), &counter, &handles, label.is_none());
+                let samples = sample_until_done(
+                    label.unwrap_or(""),
+                    &counter,
+                    &handles,
+                    label.is_none(),
+                    on_sample.as_deref(),
+                );
 
                 let mut result = UdpThroughput {
                     samples,
@@ -801,7 +844,13 @@ impl UdpTest {
                     .collect();
                 // The live lines show what we send; the result uses what the
                 // server reports it received
-                sample_until_done(label.unwrap_or(""), &counter, &handles, label.is_none());
+                sample_until_done(
+                    label.unwrap_or(""),
+                    &counter,
+                    &handles,
+                    label.is_none(),
+                    on_sample.as_deref(),
+                );
 
                 let mut result = UdpThroughput {
                     ..Default::default()
@@ -846,7 +895,8 @@ impl UdpTest {
         let mut steps = vec![];
         let mut target = SEARCH_START_BPS;
         let mut per_flow = dir.start_per_flow_bps();
-        // What arrived the last time this target was retried with more flows
+        // How often the current target has been run again, and what arrived last time
+        let mut retries = 0u32;
         let mut retried_delivered: Option<u64> = None;
         loop {
             let flows = flows_for(target, per_flow, fixed_flows);
@@ -858,32 +908,30 @@ impl UdpTest {
                 delivered_bps,
                 loss_pct: t.loss_pct(),
                 flows,
-                retrying: false,
+                retry: Retry::No,
             };
-            // Loss may come from asking too much of each flow: try the same
-            // rate again over twice the flows before calling it the limit
-            // ...unless the last retry showed more flows don't help
-            let flows_helped =
-                retried_delivered.is_none_or(|prev| delivered_bps as f64 > prev as f64 * 1.1);
-            if !step.clean()
-                && flows_helped
-                && fixed_flows.is_none()
-                && flows < MAX_FLOWS
-                && per_flow / 2 >= MIN_PER_FLOW_BPS
-            {
-                let more = flows_for(target, per_flow / 2, None);
-                if more > flows {
-                    on_step(&SearchStep {
-                        retrying: true,
-                        ..step
-                    });
-                    per_flow /= 2;
+            if !step.clean() {
+                let more_flows_possible = fixed_flows.is_none()
+                    && flows < MAX_FLOWS
+                    && per_flow / 2 >= MIN_PER_FLOW_BPS
+                    && flows_for(target, per_flow / 2, None) > flows;
+                // a retry with more flows only counts as helping if more arrived
+                let flows_helped =
+                    retried_delivered.is_none_or(|prev| delivered_bps as f64 > prev as f64 * 1.1);
+                let retry = next_retry(retries, more_flows_possible, flows_helped);
+                if retry != Retry::No {
+                    on_step(&SearchStep { retry, ..step });
+                    if retry == Retry::MoreFlows {
+                        per_flow /= 2;
+                    }
+                    retries += 1;
                     retried_delivered = Some(delivered_bps);
                     continue;
                 }
             }
             on_step(&step);
             steps.push(step);
+            retries = 0;
             retried_delivered = None;
             if !step.clean() || target >= SEARCH_MAX_BPS {
                 break;

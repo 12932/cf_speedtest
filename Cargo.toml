@@ -6,6 +6,7 @@ repository = "https://github.com/12932/cf_speedtest"
 keywords = ["cross-platform", "speedtest", "cli", "speed", "test"]
 categories = ["command-line-utilities"]
 edition = "2024"
+rust-version = "1.88"
 license = "MIT"
 description = "A command-line internet speed test tool"
 readme = "README.md"

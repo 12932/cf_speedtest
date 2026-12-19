@@ -1,0 +1,104 @@
+# Release: pushing a tag like v0.10.0 builds stripped binaries for every
+# target below and attaches them, with SHA-256 sums, to a GitHub Release.
+# Publishing to crates.io stays a manual `cargo publish`.
+
+name: release
+
+on:
+  push:
+    tags:
+      - "v*"
+
+env:
+  CARGO_TERM_COLOR: always
+  CARGO_PROFILE_RELEASE_STRIP: symbols
+  CROSS_VERSION: v0.2.5
+
+permissions:
+  contents: read
+
+jobs:
+  check-version:
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v5
+      - name: Tag must match the Cargo.toml version
+        run: |
+          version=$(sed -n 's/^version = "\(.*\)"/\1/p' Cargo.toml | head -1)
+          test "v$version" = "$GITHUB_REF_NAME" || { echo "tag $GITHUB_REF_NAME != Cargo.toml v$version"; exit 1; }
+
+  build:
+    name: build ${{ matrix.target }}
+    needs: check-version
+    runs-on: ${{ matrix.os }}
+    strategy:
+      fail-fast: false
+      matrix:
+        include:
+          # Linux: static musl binaries run on any distro and kernel >= 3.2
+          - { os: ubuntu-latest, target: x86_64-unknown-linux-musl,      cross: true }
+          - { os: ubuntu-latest, target: i686-unknown-linux-musl,        cross: true }
+          - { os: ubuntu-latest, target: aarch64-unknown-linux-musl,     cross: true }
+          - { os: ubuntu-latest, target: armv7-unknown-linux-musleabihf, cross: true }
+          - { os: ubuntu-latest, target: arm-unknown-linux-musleabihf,   cross: true }
+          - { os: ubuntu-latest, target: riscv64gc-unknown-linux-gnu,    cross: true }
+          - { os: ubuntu-latest, target: x86_64-unknown-freebsd,         cross: true }
+          # Windows: CRT linked statically, so no Visual C++ runtime is needed
+          - { os: windows-latest, target: x86_64-pc-windows-msvc }
+          - { os: windows-latest, target: i686-pc-windows-msvc }
+          - { os: windows-latest, target: aarch64-pc-windows-msvc }
+          - { os: macos-latest,   target: aarch64-apple-darwin }
+          - { os: macos-latest,   target: x86_64-apple-darwin }
+    steps:
+      - uses: actions/checkout@v5
+      - uses: dtolnay/rust-toolchain@stable
+        with:
+          targets: ${{ matrix.target }}
+      - name: Install cross
+        if: matrix.cross
+        run: |
+          dir="$RUNNER_TEMP/cross"
+          mkdir "$dir" && cd "$dir"
+          curl -sSfL "https://github.com/cross-rs/cross/releases/download/$CROSS_VERSION/cross-x86_64-unknown-linux-musl.tar.gz" | tar xz
+          echo "$dir" >> "$GITHUB_PATH"
+      - name: Build
+        shell: bash
+        run: ${{ matrix.cross && 'cross' || 'cargo' }} build --release --locked --target ${{ matrix.target }}
+        env:
+          RUSTFLAGS: ${{ contains(matrix.target, 'windows-msvc') && '-Ctarget-feature=+crt-static' || '' }}
+      - name: Package
+        shell: bash
+        run: |
+          name="cf_speedtest-$GITHUB_REF_NAME-${{ matrix.target }}"
+          mkdir -p "dist/$name"
+          cp README.md LICENSE.txt "dist/$name/"
+          cd dist
+          if [[ "${{ matrix.target }}" == *windows* ]]; then
+            cp "../target/${{ matrix.target }}/release/cf_speedtest.exe" "$name/"
+            7z a -bd "$name.zip" "$name" > /dev/null
+          else
+            cp "../target/${{ matrix.target }}/release/cf_speedtest" "$name/"
+            tar czf "$name.tar.gz" "$name"
+          fi
+          rm -r "$name"
+      - uses: actions/upload-artifact@v4
+        with:
+          name: ${{ matrix.target }}
+          path: dist/*
+
+  release:
+    needs: build
+    runs-on: ubuntu-latest
+    permissions:
+      contents: write
+    steps:
+      - uses: actions/download-artifact@v4
+        with:
+          path: dist
+          merge-multiple: true
+      - name: Checksums
+        run: cd dist && sha256sum * > SHA256SUMS && cat SHA256SUMS
+      - name: Create GitHub Release
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: gh release create "$GITHUB_REF_NAME" dist/* --repo "$GITHUB_REPOSITORY" --title "$GITHUB_REF_NAME" --generate-notes --verify-tag

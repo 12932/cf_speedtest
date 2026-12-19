@@ -1,10 +1,4 @@
-# cf_speedtestcf_speedtest has **zero dependencies**: argument parsing, HTTP, TLS, Ctrl-C handling, UDP and local time are all hand-written on top of the Rust standard library.
-
-```bash
-$ cargo build --release
-```
-
-TLS is a small hand-written TLS 1.3 client: X25519 key exchange with ChaCha20-Poly1305 or AES-128-GCM, using the CPU's AES instructions where present (AES-NI + PCLMULQDQ on x86, the ARMv8 crypto extensions on ARM). It does not check server certificates, by design: a speed test only pushes and discards bytes, so there is nothing to protect.
+# cf_speedtest
 
 ## What is this?
 cf_speedtest is an unofficial, cross-platform, command-line internet speed test tool, powered by Cloudflare's Speedtest API. By reading raw encrypted bytes straight from the socket (skipping TLS decryption on downloads), cf_speedtest can reach much higher speeds than other tools.
@@ -23,6 +17,8 @@ Here is an example of cf_speedtest running on an [AWS m5zn.6xlarge instance](htt
 ```bash
 $ cargo install cf_speedtest
 ```
+
+Prebuilt binaries for Linux, Windows, macOS and FreeBSD are attached to each [GitHub release](https://github.com/12932/cf_speedtest/releases) from 0.10.0 on.
 
 ## Usage
 ```bash
@@ -81,6 +77,8 @@ cf_speedtest has **zero dependencies**: argument parsing, HTTP, TLS, Ctrl-C hand
 ```bash
 $ cargo build --release
 ```
+
+Building needs Rust 1.88 or newer. CI runs the tests on Linux (x86, ARM, RISC-V, PowerPC, s390x), Windows (x86, ARM64), macOS, FreeBSD, NetBSD, OpenBSD and illumos.
 
 TLS is a small hand-written TLS 1.3 client: X25519 key exchange with ChaCha20-Poly1305 or AES-128-GCM, using the CPU's AES instructions where present (AES-NI + PCLMULQDQ on x86, the ARMv8 crypto extensions on ARM). It does not check server certificates, by design: a speed test only pushes and discards bytes, so there is nothing to protect.
 

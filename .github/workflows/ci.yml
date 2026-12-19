@@ -1,0 +1,192 @@
+# CI: every job below runs the full test suite on its platform, including the
+# live tests that do a real tiny-tls handshake with speed.cloudflare.com.
+#
+# - native:  GitHub-hosted runners for each OS/architecture they offer
+# - emulated: `cross` runs the tests under QEMU, which covers 32-bit and
+#   big-endian CPUs (powerpc, powerpc64, s390x) that no runner offers
+# - bsd/illumos: real FreeBSD, NetBSD, OpenBSD and OmniOS VMs
+# - msrv:    the oldest Rust in Cargo.toml's rust-version still builds and passes
+
+name: ci
+
+on:
+  workflow_dispatch:
+  pull_request:
+  push:
+    branches:
+      - master
+
+env:
+  CARGO_TERM_COLOR: always
+  CARGO_INCREMENTAL: 0
+  CARGO_PROFILE_DEV_DEBUG: 0
+  RUST_BACKTRACE: 1
+  CROSS_VERSION: v0.2.5
+
+concurrency:
+  group: ${{ github.workflow }}-${{ github.ref }}
+  cancel-in-progress: true
+
+jobs:
+  lint:
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v5
+      - uses: dtolnay/rust-toolchain@stable
+        with:
+          components: rustfmt, clippy
+      - run: cargo fmt --all -- --check
+      - run: cargo clippy --all-targets --locked -- -D warnings
+      - name: Check the crate packages (server/ excluded)
+        run: |
+          cargo package --locked --list > files.txt
+          cat files.txt
+          ! grep -q '^server/' files.txt
+          cargo publish --dry-run --locked
+
+  native:
+    name: test ${{ matrix.target }}
+    runs-on: ${{ matrix.os }}
+    strategy:
+      fail-fast: false
+      matrix:
+        include:
+          - { os: ubuntu-latest,    target: x86_64-unknown-linux-gnu }
+          - { os: ubuntu-24.04-arm, target: aarch64-unknown-linux-gnu }
+          - { os: windows-latest,   target: x86_64-pc-windows-msvc }
+          - { os: windows-latest,   target: i686-pc-windows-msvc }
+          - { os: windows-11-arm,   target: aarch64-pc-windows-msvc }
+          - { os: macos-latest,     target: aarch64-apple-darwin }
+          - { os: macos-15-intel,   target: x86_64-apple-darwin }
+    steps:
+      - uses: actions/checkout@v5
+      - uses: dtolnay/rust-toolchain@stable
+        with:
+          components: clippy
+          targets: ${{ matrix.target }}
+      - uses: Swatinem/rust-cache@v2
+        with:
+          key: ${{ matrix.target }}
+      - uses: taiki-e/install-action@nextest
+      - run: cargo clippy --all-targets --locked --target ${{ matrix.target }} -- -D warnings
+      - run: cargo nextest run --locked --no-fail-fast --target ${{ matrix.target }}
+      - name: Smoke-run the release binary
+        shell: bash
+        run: |
+          cargo build --release --locked --target ${{ matrix.target }}
+          ./target/${{ matrix.target }}/release/cf_speedtest --help
+
+  emulated:
+    name: test ${{ matrix.target }} (qemu)
+    runs-on: ubuntu-latest
+    strategy:
+      fail-fast: false
+      matrix:
+        target:
+          - i686-unknown-linux-gnu
+          - x86_64-unknown-linux-musl
+          - i686-unknown-linux-musl
+          - aarch64-unknown-linux-musl
+          - armv7-unknown-linux-gnueabihf
+          - armv7-unknown-linux-musleabihf
+          - arm-unknown-linux-gnueabihf # ARMv6: Raspberry Pi 1 / Zero
+          - riscv64gc-unknown-linux-gnu
+          - powerpc64le-unknown-linux-gnu
+          # big-endian: catches byte-order bugs in the hand-written crypto
+          - powerpc-unknown-linux-gnu
+          - powerpc64-unknown-linux-gnu
+          - s390x-unknown-linux-gnu
+    steps:
+      - uses: actions/checkout@v5
+      - uses: dtolnay/rust-toolchain@stable
+        with:
+          targets: ${{ matrix.target }}
+      - uses: Swatinem/rust-cache@v2
+        with:
+          key: ${{ matrix.target }}
+      - name: Install cross
+        run: |
+          dir="$RUNNER_TEMP/cross"
+          mkdir "$dir" && cd "$dir"
+          curl -sSfL "https://github.com/cross-rs/cross/releases/download/$CROSS_VERSION/cross-x86_64-unknown-linux-musl.tar.gz" | tar xz
+          echo "$dir" >> "$GITHUB_PATH"
+      # --release: unoptimised crypto under QEMU is slow enough to trip the
+      # cipher benchmark's time limit, and it tests the optimised build too
+      - run: cross test --release --locked --no-fail-fast --target ${{ matrix.target }}
+
+  freebsd:
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v5
+      - uses: vmactions/freebsd-vm@v1
+        with:
+          usesh: true
+          prepare: pkg install -y rust
+          run: |
+            rustc --version
+            cargo clippy --all-targets --locked -- -D warnings
+            cargo test --locked --no-fail-fast
+            cargo build --release --locked && ./target/release/cf_speedtest --help
+
+  netbsd:
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v5
+      - uses: vmactions/netbsd-vm@v1
+        with:
+          usesh: true
+          prepare: /usr/sbin/pkg_add rust
+          run: |
+            rustc --version
+            cargo test --locked --no-fail-fast
+            cargo build --release --locked && ./target/release/cf_speedtest --help
+
+  openbsd:
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v5
+      - uses: vmactions/openbsd-vm@v1
+        with:
+          usesh: true
+          prepare: pkg_add -I rust
+          run: |
+            rustc --version
+            cargo test --locked --no-fail-fast
+            cargo build --release --locked && ./target/release/cf_speedtest --help
+
+  illumos:
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v5
+      - uses: vmactions/omnios-vm@v1
+        with:
+          usesh: true
+          prepare: |
+            pkg install build-essential || [ $? -eq 4 ] # 4: already installed
+            curl -sSf https://sh.rustup.rs | sh -s -- -y --profile minimal
+          run: |
+            . "$HOME/.cargo/env"
+            rustc --version
+            cargo test --locked --no-fail-fast
+            cargo build --release --locked && ./target/release/cf_speedtest --help
+
+  msrv:
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v5
+      - name: Read rust-version from Cargo.toml
+        id: msrv
+        run: echo "version=$(sed -n 's/^rust-version = "\(.*\)"/\1/p' Cargo.toml)" >> "$GITHUB_OUTPUT"
+      - uses: dtolnay/rust-toolchain@master
+        with:
+          toolchain: ${{ steps.msrv.outputs.version }}
+      - run: cargo test --locked --no-fail-fast
+
+  ci-pass:
+    name: CI Pass Check
+    if: always()
+    needs: [lint, native, emulated, freebsd, netbsd, openbsd, illumos, msrv]
+    runs-on: ubuntu-latest
+    steps:
+      - name: Fail if any job failed
+        run: '! ${{ contains(needs.*.result, ''failure'') || contains(needs.*.result, ''cancelled'') }}'

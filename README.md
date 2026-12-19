@@ -9,9 +9,9 @@ Each test reports:
 - Your location and the Cloudflare server location (IATA code, city, country)
 - With `--udp`: packet loss, split into upload and download
 
-Here is an example of cf_speedtest running on an [AWS m5zn.6xlarge instance](https://aws.amazon.com/blogs/aws/new-ec2-m5zn-instances-fastest-intel-xeon-scalable-cpu-in-the-cloud/) (advertised as 50Gbit capable):
+Here is cf_speedtest downloading at over 190 Gbit/s with 256 connections, on an [AWS c8gn.24xlarge instance](https://aws.amazon.com/ec2/instance-types/c8g/) (Graviton4, advertised as 300 Gbit capable) in us-west-2:
 
-[![asciicast](https://asciinema.org/a/ujPEsr7KuGkNtcF7MGzemRO9z.svg)](https://asciinema.org/a/ujPEsr7KuGkNtcF7MGzemRO9z)
+[![asciicast](https://asciinema.org/a/w78H6oFhAmlq7xWE.svg)](https://asciinema.org/a/w78H6oFhAmlq7xWE)
 
 ## Installation
 ```bash

@@ -95,7 +95,6 @@ jobs:
               target: "armv7-unknown-linux-musleabihf",
               cross: true,
             }
-        features: ["--all-features", "--no-default-features"]
     steps:
       - name: Checkout repository
         uses: actions/checkout@v5.0.0
@@ -128,16 +127,16 @@ jobs:
 
       - name: Run clippy
         if: ${{ !matrix.info.cross }}
-        run: cargo clippy --all-features --target=${{ matrix.info.target }} -- -D warnings
+        run: cargo clippy --target=${{ matrix.info.target }} -- -D warnings
 
       - name: Build tests
-        run: ${{ matrix.info.cross && 'cross' || 'cargo' }} test --no-run --locked ${{ matrix.features }} --target=${{ matrix.info.target }}
+        run: ${{ matrix.info.cross && 'cross' || 'cargo' }} test --no-run --locked --target=${{ matrix.info.target }}
         env:
           RUST_BACKTRACE: full
 
       - name: Run tests
         if: ${{ !matrix.info.cross }}
-        run: cargo test --no-fail-fast ${{ matrix.features }} --target=${{ matrix.info.target }} -- --nocapture --quiet
+        run: cargo test --no-fail-fast --target=${{ matrix.info.target }} -- --nocapture --quiet
         env:
           RUST_BACKTRACE: full
 

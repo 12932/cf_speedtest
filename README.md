@@ -1,4 +1,10 @@
-# cf_speedtest
+# cf_speedtestcf_speedtest has **zero dependencies**: argument parsing, HTTP, TLS, Ctrl-C handling, UDP and local time are all hand-written on top of the Rust standard library.
+
+```bash
+$ cargo build --release
+```
+
+TLS is a small hand-written TLS 1.3 client: X25519 key exchange with ChaCha20-Poly1305 or AES-128-GCM, using the CPU's AES instructions where present (AES-NI + PCLMULQDQ on x86, the ARMv8 crypto extensions on ARM). It does not check server certificates, by design: a speed test only pushes and discards bytes, so there is nothing to protect.
 
 ## What is this?
 cf_speedtest is an unofficial, cross-platform, command-line internet speed test tool, powered by Cloudflare's Speedtest API. By reading raw encrypted bytes straight from the socket (skipping TLS decryption on downloads), cf_speedtest can reach much higher speeds than other tools.
@@ -70,17 +76,13 @@ Output includes: version, protocol (`tcp` or `udp`), timestamp, server IATA/city
 With `--udp`, five fields follow: `packet_loss_pct`, `packet_loss_up_pct`, `packet_loss_down_pct`, `download_loss_pct` and `upload_loss_pct`.
 
 ## Building
-cf_speedtest keeps its dependencies to a minimum: argument parsing, HTTP, Ctrl-C handling, UDP and local time are all hand-written on top of the standard library. The default build depends only on [rustls](https://github.com/rustls/rustls) and [webpki-roots](https://github.com/rustls/webpki-roots) for TLS.
+cf_speedtest has **zero dependencies**: argument parsing, HTTP, TLS, Ctrl-C handling, UDP and local time are all hand-written on top of the Rust standard library.
 
 ```bash
-$ cargo build --release                          # default: rustls
-$ cargo build --release --no-default-features    # experimental tiny-tls, zero dependencies
+$ cargo build --release
 ```
 
-| Feature | Description |
-|---------|-------------|
-| `rustls-tls` (default) | TLS through rustls, with certificate verification |
-| `tiny-tls` | **Experimental** hand-written TLS 1.3 client: X25519 key exchange with ChaCha20-Poly1305 or AES-128-GCM. It does **not** verify server certificates. `--cipher aes128` needs a CPU with AES instructions (AES-NI + PCLMULQDQ on x86, the ARMv8 crypto extensions on ARM). Used when built with `--features tiny-tls` or `--no-default-features`. |
+TLS is a small hand-written TLS 1.3 client: X25519 key exchange with ChaCha20-Poly1305 or AES-128-GCM, using the CPU's AES instructions where present (AES-NI + PCLMULQDQ on x86, the ARMv8 crypto extensions on ARM). It does not check server certificates, by design: a speed test only pushes and discards bytes, so there is nothing to protect.
 
 ## Disclaimers
 - This tool is completely unofficial, Cloudflare can block this tool at any time if they wanted to (I suspect they won't, because they chill like that)

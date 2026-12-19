@@ -2,8 +2,7 @@
 //!
 //! Only uploads care. Downloads read the raw encrypted bytes off the socket without decrypting
 //! them, so the cipher costs the client nothing there. The upload cost is the client encrypting
-//! records, which is a pure CPU question, so this times the TLS backend actually in use (aws-lc
-//! for rustls, the hand-written code for tiny-tls) sealing 16 KiB records in memory.
+//! records, which is a pure CPU question, so this times tiny_tls sealing 16 KiB records in memory.
 //!
 //! It runs on a background thread while the latency and metadata probes wait on the network.
 

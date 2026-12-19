@@ -1,13 +1,12 @@
-//! EXPERIMENTAL hand-written TLS 1.3 client (RFC 8446).
+//! Hand-written TLS 1.3 client (RFC 8446), the only TLS in cf_speedtest.
 //!
 //! Supports X25519 key exchange with either TLS_CHACHA20_POLY1305_SHA256 or
 //! TLS_AES_128_GCM_SHA256 (one suite is offered per connection).
 //!
-//! INSECURE: the server's certificate is never checked, so anyone able to
-//! intercept the connection can impersonate the server. The traffic is
-//! still encrypted, and the server's Finished message is verified, but
-//! that only proves we share keys with *someone*. Fine for pushing bytes
-//! at a speed test server, wrong for anything that matters.
+//! The server's certificate is deliberately not checked. A speed test only
+//! pushes and discards bytes, so there is nothing to protect: if something
+//! answers in the server's place, the worst case is timing the wrong bytes.
+//! The traffic is still encrypted and the server's Finished message verified.
 
 mod aes_gcm;
 mod chacha;
@@ -575,7 +574,7 @@ impl Read for TlsStream {
             if self.closed {
                 return Ok(0);
             }
-            // a peer closing without close_notify surfaces as UnexpectedEof, like rustls
+            // a peer closing without close_notify surfaces as UnexpectedEof
             let (header, body) = read_record(&mut self.tcp)?;
             match header[0] {
                 CONTENT_APP_DATA => {}
@@ -707,7 +706,7 @@ pub(crate) mod tests {
 }
 
 /// Encryption throughput for both suites. Run with:
-/// cargo test --release --no-default-features seal_throughput -- --ignored --nocapture
+/// cargo test --release seal_throughput -- --ignored --nocapture
 #[cfg(test)]
 #[test]
 #[ignore]

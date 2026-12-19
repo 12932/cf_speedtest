@@ -301,7 +301,7 @@ impl UserArgs {
         if !crate::tls::supports(cipher) {
             return Err(Box::new(std::io::Error::new(
                 std::io::ErrorKind::InvalidInput,
-                "--cipher aes128 needs a CPU with AES instructions in this tiny-tls build; use --cipher chacha20",
+                "--cipher aes128 needs a CPU with AES instructions; use --cipher chacha20",
             )));
         }
         Ok(())

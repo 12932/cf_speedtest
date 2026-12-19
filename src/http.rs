@@ -1,4 +1,4 @@
-//! Minimal HTTP/1.1 client over TLS (rustls or tiny_tls, see tls.rs): just enough for the speedtest's
+//! Minimal HTTP/1.1 client over TLS (tiny_tls, see tls.rs): just enough for the speedtest's
 //! GET /meta, GET /cdn-cgi/trace and chunked POST /__up requests.
 
 use std::io::{self, BufRead, BufReader, Read, Write};
@@ -323,7 +323,7 @@ fn read_chunked(s: &mut impl BufRead, body: &mut Vec<u8>) -> io::Result<()> {
     }
 }
 
-/// Read to EOF. Servers often close without a TLS close_notify, which rustls
+/// Read to EOF. Servers often close without a TLS close_notify, which tiny_tls
 /// reports as UnexpectedEof: treat that as the end of the body.
 fn read_until_close(s: &mut impl Read, body: &mut Vec<u8>) -> io::Result<()> {
     match s.read_to_end(body) {

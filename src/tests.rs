@@ -799,8 +799,10 @@ fn test_cipher_auto_args() {
     assert_eq!(args.cipher, "auto");
     assert_eq!(args.cipher(), None);
     assert!(args.validate().is_ok());
-    let mut fixed = UserArgs::default();
-    fixed.cipher = "chacha20".into();
+    let mut fixed = UserArgs {
+        cipher: "chacha20".into(),
+        ..Default::default()
+    };
     assert!(fixed.validate().is_ok());
     assert_eq!(fixed.cipher(), Some(TlsCipher::Chacha20Poly1305));
     fixed.cipher = "AUTO".into();
@@ -847,8 +849,15 @@ fn test_cipher_pick_benchmark_is_quick() {
     let t = Instant::now();
     let p = crate::cipher_pick::start(None, false).join().unwrap();
     // 8 ms of work; generous headroom for a loaded debug-build test machine
-    assert!(t.elapsed() < Duration::from_millis(200), "{:?}", t.elapsed());
-    assert!(matches!(p.reason, crate::cipher_pick::Reason::Measured { .. }));
+    assert!(
+        t.elapsed() < Duration::from_millis(200),
+        "{:?}",
+        t.elapsed()
+    );
+    assert!(matches!(
+        p.reason,
+        crate::cipher_pick::Reason::Measured { .. }
+    ));
     println!("{}", crate::cipher_pick::describe(&p));
 }
 
@@ -866,7 +875,11 @@ fn cipher_pick_stability() {
         if p.cipher == TlsCipher::Aes128Gcm {
             aes_wins += 1;
         }
-        if let crate::cipher_pick::Reason::Measured { chacha, aes: Some(aes) } = p.reason {
+        if let crate::cipher_pick::Reason::Measured {
+            chacha,
+            aes: Some(aes),
+        } = p.reason
+        {
             lo = lo.min(aes / chacha);
             hi = hi.max(aes / chacha);
         }

@@ -17,20 +17,6 @@ name = "cf_speedtest"
 path = "src/main.rs"
 doc = false
 
-[dependencies]
-rustls = { version = "0.23.49", default-features = false, features = ["std", "aws_lc_rs"], optional = true }
-webpki-roots = { version = "1.0.12", optional = true }
-# already pulled in by rustls; used directly only to time its ciphers for --cipher auto
-aws-lc-rs = { version = "1.20.0", default-features = false, optional = true }
-
-[features]
-default = ["rustls-tls"]
-rustls-tls = ["dep:rustls", "dep:webpki-roots", "dep:aws-lc-rs"]
-# EXPERIMENTAL: hand-written TLS 1.3 client (X25519 + ChaCha20-Poly1305 only)
-# that does NOT verify server certificates. Takes priority over rustls-tls,
-# and is also used when built with --no-default-features.
-tiny-tls = []
-
 [profile.release]
 debug = false
 strip = "none"

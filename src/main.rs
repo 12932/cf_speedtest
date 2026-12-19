@@ -27,10 +27,7 @@ mod args;
 mod cipher_pick;
 use args::{TlsCipher, UserArgs};
 
-#[cfg(all(feature = "rustls-tls", not(feature = "tiny-tls")))]
-mod agent;
 mod http;
-#[cfg(not(all(feature = "rustls-tls", not(feature = "tiny-tls"))))]
 mod tiny_tls;
 mod tls;
 use crate::http::HttpClient;

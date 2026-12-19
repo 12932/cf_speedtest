@@ -10,7 +10,7 @@ rust-version = "1.88"
 license = "MIT"
 description = "A command-line internet speed test tool"
 readme = "README.md"
-exclude = ["server/", "location_fetcher.py", "renovate.json"]
+exclude = ["server/", "location_fetcher.py"]
 default-run = "cf_speedtest"
 
 [[bin]]

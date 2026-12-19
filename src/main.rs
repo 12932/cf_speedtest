@@ -231,7 +231,11 @@ fn path_of(server: &str, endpoint: &str) -> String {
 
 /// Returns (user_country, colo_iata) from the /meta endpoint
 fn get_meta_info(server: &str, cipher: TlsCipher) -> Result<(String, String)> {
-    let mut client = HttpClient::new(server, cipher)?;
+    get_meta_info_on(&mut HttpClient::new(server, cipher)?, server)
+}
+
+/// As get_meta_info, on an existing connection so later requests on it reach the same colo
+fn get_meta_info_on(client: &mut HttpClient, server: &str) -> Result<(String, String)> {
     let referer = format!("{server}/");
     let body = client.get(&path_of(server, "/meta"), &[("Referer", &referer)])?;
     let body = String::from_utf8_lossy(&body);
@@ -263,15 +267,30 @@ fn compute_jitter(latency_samples: &[Duration]) -> Duration {
     total / count as u32
 }
 
+/// The `colo=` line of a /cdn-cgi/trace body: which colo answered the request
+fn trace_colo(body: &[u8]) -> Option<String> {
+    String::from_utf8_lossy(body)
+        .lines()
+        .find_map(|l| l.strip_prefix("colo="))
+        .map(|c| c.trim().to_string())
+        .filter(|c| !c.is_empty())
+}
+
 // Get http latency and jitter by requesting the cgi endpoint 8 times
 // Latency = fastest sample, Jitter = mean absolute difference between consecutive samples (skipping first)
-fn get_latency_and_jitter(server: &str, cipher: TlsCipher) -> Result<(Duration, Duration)> {
+//
+// Runs on the connection that fetched /meta: a TCP connection stays on one colo, while
+// separate connections can be routed to different colos (issue #1). Also returns the colo
+// the fastest sample's trace names, in case the connection was dropped and remade elsewhere.
+fn get_latency_and_jitter(
+    client: &mut HttpClient,
+    server: &str,
+) -> Result<(Duration, Duration, Option<String>)> {
     let start = Instant::now();
 
-    // One keep-alive connection, so samples after the first exclude the TCP/TLS handshake
-    let mut client = HttpClient::new(server, cipher)?;
     let cgi_path = path_of(server, "/cdn-cgi/trace");
     let mut latency_vec = Vec::new();
+    let mut best: Option<(Duration, Option<String>)> = None;
 
     for _ in 0..LATENCY_TEST_COUNT {
         // if vec length 2 or greater and we've spent a lot of time
@@ -282,16 +301,19 @@ fn get_latency_and_jitter(server: &str, cipher: TlsCipher) -> Result<(Duration, 
 
         let now = Instant::now();
 
-        let _response = client.get(&cgi_path, &[])?;
+        let response = client.get(&cgi_path, &[])?;
 
         let total_time = now.elapsed();
         latency_vec.push(total_time);
+        if best.as_ref().is_none_or(|(t, _)| total_time < *t) {
+            best = Some((total_time, trace_colo(&response)));
+        }
     }
 
-    let best_time = latency_vec.iter().min().unwrap().to_owned();
+    let (best_time, colo) = best.expect("at least one latency sample");
     let jitter = compute_jitter(&latency_vec);
 
-    Ok((best_time, jitter))
+    Ok((best_time, jitter, colo))
 }
 
 fn get_current_timestamp() -> String {
@@ -442,9 +464,16 @@ fn download_test(
 }
 
 fn collect_preamble_data(server: &str, cipher: TlsCipher) -> PreambleData {
-    let mut preamble = collect_location(server, cipher);
-    let (latency, jitter) =
-        get_latency_and_jitter(server, cipher).expect("Couldn't get server latency");
+    // One connection for /meta and the latency samples, so both describe the same colo
+    let mut client = HttpClient::new(server, cipher).expect("Couldn't connect to the server");
+    let timestamp = get_current_timestamp();
+    let (user_country, meta_iata) =
+        get_meta_info_on(&mut client, server).expect("Couldn't get meta info");
+    let (latency, jitter, trace_iata) =
+        get_latency_and_jitter(&mut client, server).expect("Couldn't get server latency");
+    // The trace response names the colo the latency was measured to
+    let server_iata = trace_iata.unwrap_or(meta_iata);
+    let mut preamble = build_preamble(timestamp, &user_country, server_iata);
     preamble.latency = latency;
     preamble.jitter = jitter;
     preamble
@@ -455,7 +484,11 @@ fn collect_location(server: &str, cipher: TlsCipher) -> PreambleData {
     let timestamp = get_current_timestamp();
     let (user_country, server_iata) =
         get_meta_info(server, cipher).expect("Couldn't get meta info");
-    let user_country_full = locations::lookup_country(&user_country)
+    build_preamble(timestamp, &user_country, server_iata)
+}
+
+fn build_preamble(timestamp: String, user_country: &str, server_iata: String) -> PreambleData {
+    let user_country_full = locations::lookup_country(user_country)
         .unwrap_or("UNKNOWN")
         .to_string();
 

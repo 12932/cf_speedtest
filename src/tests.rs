@@ -884,3 +884,23 @@ fn test_udp_next_retry() {
     // and never more than three times per target
     assert_eq!(next_retry(3, true, true), Retry::No);
 }
+
+#[test]
+fn test_trace_colo() {
+    let body = b"fl=1f1\nh=speed.cloudflare.com\nip=203.0.113.1\nts=1.2\nvisit_scheme=https\ncolo=PER\nhttp=http/1.1\nloc=AU\n";
+    assert_eq!(trace_colo(body).as_deref(), Some("PER"));
+    assert_eq!(
+        trace_colo(b"colo=SYD\r\nloc=AU\r\n").as_deref(),
+        Some("SYD")
+    );
+    assert_eq!(trace_colo(b"fl=1\nloc=AU\n"), None);
+    assert_eq!(trace_colo(b"colo=\n"), None);
+}
+
+#[test]
+fn test_meta_and_latency_share_a_colo() {
+    let mut client = HttpClient::new(TEST_SERVER, TEST_CIPHER).unwrap();
+    let (_country, meta_colo) = get_meta_info_on(&mut client, TEST_SERVER).unwrap();
+    let (_latency, _jitter, trace_colo) = get_latency_and_jitter(&mut client, TEST_SERVER).unwrap();
+    assert_eq!(trace_colo.as_deref(), Some(meta_colo.as_str()));
+}

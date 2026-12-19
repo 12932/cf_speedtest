@@ -116,17 +116,19 @@ mod os {
 
     // time_t as the plain `localtime_r` symbol expects it. It is 64-bit on every 64-bit Unix.
     // On 32-bit, the plain symbol takes a 32-bit time_t on glibc, musl (its legacy symbol),
-    // NetBSD (likewise), macOS, illumos and FreeBSD i386, but a 64-bit one on OpenBSD and on
-    // FreeBSD for every other 32-bit architecture.
+    // macOS, illumos and FreeBSD i386, but a 64-bit one on OpenBSD and on FreeBSD for every
+    // other 32-bit architecture. NetBSD binds `__localtime_r50` (see below), 64-bit everywhere.
     #[cfg(any(
         target_pointer_width = "64",
         target_os = "openbsd",
+        target_os = "netbsd",
         all(target_os = "freebsd", not(target_arch = "x86"))
     ))]
     type TimeT = i64;
     #[cfg(not(any(
         target_pointer_width = "64",
         target_os = "openbsd",
+        target_os = "netbsd",
         all(target_os = "freebsd", not(target_arch = "x86"))
     )))]
     type TimeT = i32;
@@ -137,6 +139,9 @@ mod os {
     struct TmBuf([c_int; 32]);
 
     unsafe extern "C" {
+        // NetBSD 6.0+ moved to a 64-bit time_t and renamed the real function; its plain
+        // `localtime_r` is a compatibility shim for the old 32-bit time_t (as the libc crate does)
+        #[cfg_attr(target_os = "netbsd", link_name = "__localtime_r50")]
         fn localtime_r(t: *const TimeT, tm: *mut TmBuf) -> *mut TmBuf;
     }
 

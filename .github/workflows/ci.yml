@@ -154,7 +154,8 @@ jobs:
           cross test --release --locked --no-run --target x86_64-unknown-netbsd
           cross build --release --locked --target x86_64-unknown-netbsd
           d=target/x86_64-unknown-netbsd/release
-          cp "$(find $d/deps -maxdepth 1 -type f -name 'cf_speedtest-*' ! -name '*.d' | head -1)" netbsd-tests
+          # newer cargo puts test binaries under build/*/out/, older ones under deps/
+          cp "$(find $d -type f -perm -u+x -name 'cf_speedtest-*' ! -name '*.*' | head -1)" netbsd-tests
           cp $d/cf_speedtest netbsd-bin
       - uses: vmactions/netbsd-vm@v1
         with:

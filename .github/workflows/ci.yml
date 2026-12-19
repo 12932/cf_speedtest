@@ -116,6 +116,7 @@ jobs:
 
   freebsd:
     runs-on: ubuntu-latest
+    timeout-minutes: 30
     steps:
       - uses: actions/checkout@v5
       - uses: vmactions/freebsd-vm@v1
@@ -128,21 +129,46 @@ jobs:
             cargo test --locked --no-fail-fast
             cargo build --release --locked && ./target/release/cf_speedtest --help
 
+  # Rust is cross-compiled on the Linux host and the binaries run in the VM:
+  # installing Rust with pkg_add inside the VM hangs when its package mirrors
+  # refuse connections.
   netbsd:
     runs-on: ubuntu-latest
+    timeout-minutes: 30
     steps:
       - uses: actions/checkout@v5
+      - uses: dtolnay/rust-toolchain@stable
+        with:
+          targets: x86_64-unknown-netbsd
+      - name: Install cross
+        run: |
+          dir="$RUNNER_TEMP/cross"
+          mkdir "$dir" && cd "$dir"
+          curl -sSfL "https://github.com/cross-rs/cross/releases/download/$CROSS_VERSION/cross-x86_64-unknown-linux-musl.tar.gz" | tar xz
+          echo "$dir" >> "$GITHUB_PATH"
+      - name: Cross-compile the tests and the release binary
+        run: |
+          cross test --release --locked --no-run --target x86_64-unknown-netbsd
+          cross build --release --locked --target x86_64-unknown-netbsd
+          d=target/x86_64-unknown-netbsd/release
+          cp "$(find $d/deps -maxdepth 1 -type f -name 'cf_speedtest-*' ! -name '*.d' | head -1)" netbsd-tests
+          cp $d/cf_speedtest netbsd-bin
       - uses: vmactions/netbsd-vm@v1
         with:
           usesh: true
-          prepare: /usr/sbin/pkg_add rust
           run: |
-            rustc --version
-            cargo test --locked --no-fail-fast
-            cargo build --release --locked && ./target/release/cf_speedtest --help
+            uname -a
+            ./netbsd-bin --help
+            if ftp -o /dev/null "https://speed.cloudflare.com/__down?bytes=1"; then
+              ./netbsd-tests
+            else
+              echo "::warning::NetBSD VM has no internet access; skipping the 4 live-network tests"
+              ./netbsd-tests --skip test_reachability --skip test_server_location_is_known --skip test_download --skip test_upload
+            fi
 
   openbsd:
     runs-on: ubuntu-latest
+    timeout-minutes: 30
     steps:
       - uses: actions/checkout@v5
       - uses: vmactions/openbsd-vm@v1
@@ -156,6 +182,7 @@ jobs:
 
   illumos:
     runs-on: ubuntu-latest
+    timeout-minutes: 30
     steps:
       - uses: actions/checkout@v5
       - uses: vmactions/omnios-vm@v1

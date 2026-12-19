@@ -298,7 +298,6 @@ fn test_build_speedtest_result() {
         latency: Duration::from_millis(12),
         jitter: Duration::from_micros(1560),
         udp_ping: None,
-        tls_cipher: None,
     };
 
     let test_results = TestResults {
@@ -641,7 +640,6 @@ fn test_udp_preamble_uses_probes() {
         latency: Duration::ZERO,
         jitter: Duration::ZERO,
         udp_ping: None,
-        tls_cipher: None,
     };
     let report = make_udp_report();
     apply_udp_ping(&mut preamble, report.ping.clone());
@@ -812,27 +810,11 @@ fn test_cipher_auto_args() {
 }
 
 #[test]
-fn test_cipher_choose_and_describe() {
-    use crate::cipher_pick::{Pick, Reason, choose, describe};
+fn test_cipher_choose() {
+    use crate::cipher_pick::choose;
     assert_eq!(choose(1.0, Some(2.0)), TlsCipher::Aes128Gcm);
     assert_eq!(choose(2.0, Some(1.0)), TlsCipher::Chacha20Poly1305);
     assert_eq!(choose(2.0, None), TlsCipher::Chacha20Poly1305);
-    let measured = Pick {
-        cipher: TlsCipher::Aes128Gcm,
-        reason: Reason::Measured {
-            chacha: 437.5e6,
-            aes: Some(1225e6),
-        },
-    };
-    assert_eq!(
-        describe(&measured),
-        "AES-128-GCM (auto: AES 9.8 vs ChaCha20 3.5 Gbit/s per core)"
-    );
-    let fixed = Pick {
-        cipher: TlsCipher::Chacha20Poly1305,
-        reason: Reason::Fixed,
-    };
-    assert_eq!(describe(&fixed), "ChaCha20-Poly1305 (--cipher)");
 }
 
 #[test]
@@ -858,7 +840,6 @@ fn test_cipher_pick_benchmark_is_quick() {
         p.reason,
         crate::cipher_pick::Reason::Measured { .. }
     ));
-    println!("{}", crate::cipher_pick::describe(&p));
 }
 
 /// How stable the 8 ms decision is. Run with:

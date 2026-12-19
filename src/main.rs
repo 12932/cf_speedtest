@@ -22,6 +22,17 @@ static MIN_STAGGER_MS: u64 = 20;
 // Download read buffer. read() returns whatever has arrived, so a large buffer never
 // delays counting; it lets a slow or busy CPU drain a backlog in one call.
 const DOWNLOAD_READ_BUFFER: usize = 256 * 1024;
+/// Socket read timeout during download and upload tests: how often a blocked thread wakes to
+/// check the exit flag, so every thread stops within this long of the deadline
+const TEST_POLL: Duration = Duration::from_millis(200);
+/// A test connection that moves no data for this long is dropped and replaced
+const STALL_TIMEOUT: Duration = Duration::from_secs(3);
+/// Pause before replacing a test connection that failed
+const RETRY_DELAY: Duration = Duration::from_millis(250);
+/// How long to wait for test threads after the deadline. Reading threads stop within TEST_POLL;
+/// one caught in a TCP connect or TLS handshake cannot be interrupted, so it is left to finish
+/// on its own (it checks the exit flag as soon as it connects, then closes).
+const JOIN_GRACE: Duration = Duration::from_millis(500);
 
 mod args;
 mod cipher_pick;
@@ -62,8 +73,6 @@ struct PreambleData {
     jitter: Duration,
     /// Set in UDP mode: latency and jitter above then come from these probes
     udp_ping: Option<udp::PingResult>,
-    /// The TLS cipher line, TCP mode only
-    tls_cipher: Option<String>,
 }
 
 struct SpeedtestResult {
@@ -296,7 +305,10 @@ fn upload_test(
     total_up_bytes_counter: &Arc<AtomicUsize>,
     exit_signal: &Arc<AtomicBool>,
 ) -> Result<()> {
-    let mut client = HttpClient::new(server, cipher)?;
+    // A write or read blocked for STALL_TIMEOUT means the connection has stalled: give up
+    // on it and reconnect. (Writes cannot use the short TEST_POLL timeout: a briefly full
+    // send buffer is normal, and a timed-out send leaves the connection unusable.)
+    let mut client = HttpClient::new(server, cipher)?.with_io_timeout(STALL_TIMEOUT);
     let upload_path = path_of(server, "/__up?measId=0");
 
     loop {
@@ -307,16 +319,22 @@ fn upload_test(
             exit_signal: exit_signal.clone(),
         };
 
-        // Streams the body chunked, then reads and discards the response
+        // Streams the body chunked, then reads and discards the response. Once the test is
+        // over the body ends early and the response is not waited for.
         if let Err(err) = client.post_chunked(
             &upload_path,
             &[("Content-Type", "text/plain;charset=UTF-8")],
             &mut upload_helper,
+            Some(exit_signal),
         ) {
-            if !CTRL_C_PRESSED.load(Ordering::Relaxed) {
-                eprintln!("Error in upload thread: {err}");
+            // errors after the deadline are just connections being dropped
+            if exit_signal.load(Ordering::Relaxed) || CTRL_C_PRESSED.load(Ordering::Relaxed) {
+                return Ok(());
             }
-            return Ok(());
+            eprintln!("Error in upload thread: {err}");
+            // the client reconnects on the next request; keep this thread in the test
+            std::thread::sleep(RETRY_DELAY);
+            continue;
         }
 
         if exit_signal.load(Ordering::Relaxed) {
@@ -350,14 +368,27 @@ fn download_test(
         ) {
             Ok(conn) => conn,
             Err(err) => {
-                if !CTRL_C_PRESSED.load(Ordering::Relaxed) {
-                    eprintln!("Error in download thread: {err}");
+                if exit_signal.load(Ordering::Relaxed) || CTRL_C_PRESSED.load(Ordering::Relaxed) {
+                    return Ok(());
                 }
-                return Ok(());
+                eprintln!("Error in download thread: {err}");
+                // try again shortly rather than losing this thread for the rest of the test
+                std::thread::sleep(RETRY_DELAY);
+                continue;
             }
         };
 
+        // Short read timeouts: a blocked read wakes every TEST_POLL to check the exit flag
+        // and the stall clock, instead of sitting out the full connect timeout
+        if let Err(err) = conn.set_read_timeout(TEST_POLL) {
+            if !exit_signal.load(Ordering::Relaxed) && !CTRL_C_PRESSED.load(Ordering::Relaxed) {
+                eprintln!("Error in download thread: {err}");
+            }
+            continue;
+        }
+
         let mut total_bytes_sank: usize = 0;
+        let mut last_data = Instant::now();
 
         // Read from this connection until it's exhausted
         loop {
@@ -369,14 +400,31 @@ fn download_test(
             // Read raw encrypted bytes directly from socket (no TLS decryption!)
             let bytes_read = match conn.read_encrypted_bytes(&mut buf) {
                 Ok(n) => n,
+                // the read timed out: Windows says TimedOut, Unix WouldBlock
+                Err(err)
+                    if matches!(
+                        err.kind(),
+                        io::ErrorKind::WouldBlock | io::ErrorKind::TimedOut
+                    ) =>
+                {
+                    if last_data.elapsed() >= STALL_TIMEOUT {
+                        // gone silent without closing: replace it
+                        break;
+                    }
+                    continue;
+                }
                 Err(err) => {
-                    if !CTRL_C_PRESSED.load(Ordering::Relaxed) {
+                    // errors after the deadline are just connections being dropped
+                    if !exit_signal.load(Ordering::Relaxed)
+                        && !CTRL_C_PRESSED.load(Ordering::Relaxed)
+                    {
                         eprintln!("Error reading from socket: {err}");
                     }
                     // Connection error, break to create a new connection
                     break;
                 }
             };
+            last_data = Instant::now();
 
             if bytes_read == 0 {
                 if total_bytes_sank == 0 {
@@ -427,7 +475,6 @@ fn collect_location(server: &str, cipher: TlsCipher) -> PreambleData {
         latency: Duration::ZERO,
         jitter: Duration::ZERO,
         udp_ping: None,
-        tls_cipher: None,
     }
 }
 
@@ -450,9 +497,6 @@ fn print_preamble(data: &PreambleData) {
         "{:<32} {} - {}, {}",
         "Server Location:", data.server_iata, data.server_city, data.server_country
     );
-    if let Some(cipher) = &data.tls_cipher {
-        println!("{:<32} {}", "TLS Cipher:", cipher);
-    }
     match &data.udp_ping {
         None => {
             println!("{:<32} {}ms", "Latency (HTTP):", data.latency.as_millis());
@@ -612,9 +656,7 @@ fn run_download_test(
     if !quiet {
         println!("Waiting for download threads to finish...");
     }
-    for handle in down_handles {
-        handle.join().expect("Couldn't join download thread");
-    }
+    join_with_grace(down_handles);
 
     // Mark download as completed
     if let Ok(mut shared_results) = results.lock() {
@@ -697,9 +739,7 @@ fn run_upload_test(
     if !quiet {
         println!("Waiting for upload threads to finish...");
     }
-    for handle in up_handles {
-        handle.join().expect("Couldn't join upload thread");
-    }
+    join_with_grace(up_handles);
 
     // Mark upload as completed
     if let Ok(mut shared_results) = results.lock() {
@@ -1065,9 +1105,8 @@ fn main() {
     // Collect preamble data (meta info, latency, jitter). The probes are a few small
     // requests, so their cipher does not matter: use the fixed one, else ChaCha20.
     let probe_cipher = config.cipher().unwrap_or(TlsCipher::Chacha20Poly1305);
-    let mut preamble = collect_preamble_data(&config.server, probe_cipher);
+    let preamble = collect_preamble_data(&config.server, probe_cipher);
     let pick = pick.join().expect("cipher benchmark thread panicked");
-    preamble.tls_cipher = Some(cipher_pick::describe(&pick));
     let cipher = pick.cipher;
     if !quiet {
         print_preamble(&preamble);
@@ -1100,6 +1139,21 @@ fn main() {
         }
         _ => {
             print_results_table(&final_results);
+        }
+    }
+}
+
+/// Wait up to JOIN_GRACE for test threads to finish. Any still running are detached: they
+/// exit on their own once their connect or handshake returns.
+fn join_with_grace<T>(handles: Vec<std::thread::JoinHandle<T>>) {
+    let deadline = Instant::now() + JOIN_GRACE;
+    while Instant::now() < deadline && !handles.iter().all(|h| h.is_finished()) {
+        std::thread::sleep(Duration::from_millis(5));
+    }
+    for handle in handles {
+        if handle.is_finished() {
+            // a panicked test thread has already printed its message
+            let _ = handle.join();
         }
     }
 }

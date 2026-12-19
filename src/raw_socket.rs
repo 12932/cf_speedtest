@@ -40,6 +40,11 @@ impl RawDownloadConnection {
 
     /// Read raw encrypted TLS record bytes directly from the TCP socket
     /// This completely bypasses TLS decryption for maximum performance
+    /// How long a read may block before returning WouldBlock/TimedOut
+    pub fn set_read_timeout(&mut self, timeout: std::time::Duration) -> std::io::Result<()> {
+        self.stream.tcp().set_read_timeout(Some(timeout))
+    }
+
     pub fn read_encrypted_bytes(&mut self, buf: &mut [u8]) -> std::io::Result<usize> {
         // Read directly from TCP socket, getting encrypted TLS records
         // This is the raw wire data including TLS record headers, encrypted payload, and MAC tags

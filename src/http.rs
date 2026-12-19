@@ -3,6 +3,7 @@
 
 use std::io::{self, BufRead, BufReader, Read, Write};
 use std::net::{TcpStream, ToSocketAddrs};
+use std::sync::atomic::{AtomicBool, Ordering};
 use std::time::Duration;
 
 use crate::args::TlsCipher;
@@ -84,6 +85,8 @@ pub struct HttpClient {
     host: String,
     port: u16,
     cipher: TlsCipher,
+    /// Socket read/write timeout once connected; None keeps the connect timeout
+    io_timeout: Option<Duration>,
     stream: Option<BufReader<TlsStream>>,
 }
 
@@ -102,13 +105,24 @@ impl HttpClient {
             host: host.to_string(),
             port,
             cipher,
+            io_timeout: None,
             stream: None,
         })
     }
 
+    /// After connecting, give up on any read or write that blocks this long
+    pub fn with_io_timeout(mut self, timeout: Duration) -> Self {
+        self.io_timeout = Some(timeout);
+        self
+    }
+
     fn stream(&mut self) -> io::Result<&mut BufReader<TlsStream>> {
         if self.stream.is_none() {
-            let tls = tls_connect(&self.host, self.port, self.cipher)?;
+            let mut tls = tls_connect(&self.host, self.port, self.cipher)?;
+            if let Some(t) = self.io_timeout {
+                tls.tcp().set_read_timeout(Some(t))?;
+                tls.tcp().set_write_timeout(Some(t))?;
+            }
             self.stream = Some(BufReader::new(tls));
         }
         Ok(self.stream.as_mut().expect("just connected"))
@@ -151,12 +165,15 @@ impl HttpClient {
     }
 
     /// POST `path` streaming `body` with chunked transfer encoding, then read
-    /// and discard the response. Non-2xx statuses are errors.
+    /// and discard the response. Non-2xx statuses are errors. If `abort` is set
+    /// once the body is sent, the response is not waited for and the
+    /// connection is dropped.
     pub fn post_chunked(
         &mut self,
         path: &str,
         headers: &[(&str, &str)],
         body: &mut impl Read,
+        abort: Option<&AtomicBool>,
     ) -> io::Result<()> {
         let mut head = self.request_head("POST", path, headers);
         head.push_str("Transfer-Encoding: chunked\r\n\r\n");
@@ -177,6 +194,10 @@ impl HttpClient {
             }
             s.write_all(b"0\r\n\r\n")?;
             s.flush()?;
+            if abort.is_some_and(|a| a.load(Ordering::Relaxed)) {
+                self.stream = None;
+                return Ok(());
+            }
             self.read_response().map(|_| ())
         })();
         if result.is_err() {

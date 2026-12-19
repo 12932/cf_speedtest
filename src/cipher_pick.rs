@@ -80,32 +80,3 @@ pub fn choose(chacha: f64, aes: Option<f64>) -> TlsCipher {
         _ => TlsCipher::Chacha20Poly1305,
     }
 }
-
-pub fn cipher_name(cipher: TlsCipher) -> &'static str {
-    match cipher {
-        TlsCipher::Chacha20Poly1305 => "ChaCha20-Poly1305",
-        TlsCipher::Aes128Gcm => "AES-128-GCM",
-    }
-}
-
-/// The preamble line, e.g. `AES-128-GCM (auto: AES 9.8 vs ChaCha20 3.5 Gbit/s per core)`
-pub fn describe(pick: &Pick) -> String {
-    let name = cipher_name(pick.cipher);
-    let gbit = |bytes_per_sec: f64| bytes_per_sec * 8.0 / 1e9;
-    match pick.reason {
-        Reason::Fixed => format!("{name} (--cipher)"),
-        Reason::DownloadOnly => format!("{name} (auto: download only, no difference)"),
-        Reason::Measured {
-            chacha,
-            aes: Some(aes),
-        } => format!(
-            "{name} (auto: AES {:.1} vs ChaCha20 {:.1} Gbit/s per core)",
-            gbit(aes),
-            gbit(chacha)
-        ),
-        Reason::Measured { chacha, aes: None } => format!(
-            "{name} (auto: no AES instructions, ChaCha20 {:.1} Gbit/s per core)",
-            gbit(chacha)
-        ),
-    }
-}

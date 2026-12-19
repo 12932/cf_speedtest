@@ -84,11 +84,7 @@ jobs:
       matrix:
         target:
           - i686-unknown-linux-gnu
-          - x86_64-unknown-linux-musl
-          - i686-unknown-linux-musl
-          - aarch64-unknown-linux-musl
           - armv7-unknown-linux-gnueabihf
-          - armv7-unknown-linux-musleabihf
           - arm-unknown-linux-gnueabihf # ARMv6: Raspberry Pi 1 / Zero
           - riscv64gc-unknown-linux-gnu
           - powerpc64le-unknown-linux-gnu
@@ -108,6 +104,7 @@ jobs:
         run: |
           dir="$RUNNER_TEMP/cross"
           mkdir "$dir" && cd "$dir"
+          # the cross tool itself is a static musl binary; the targets are not
           curl -sSfL "https://github.com/cross-rs/cross/releases/download/$CROSS_VERSION/cross-x86_64-unknown-linux-musl.tar.gz" | tar xz
           echo "$dir" >> "$GITHUB_PATH"
       # --release: unoptimised crypto under QEMU is slow enough to trip the

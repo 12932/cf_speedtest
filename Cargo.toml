@@ -1,6 +1,6 @@
 [package]
 name = "cf_speedtest"
-version = "0.9.0"
+version = "0.10.0"
 authors = ["https://github.com/12932"]
 repository = "https://github.com/12932/cf_speedtest"
 keywords = ["cross-platform", "speedtest", "cli", "speed", "test"]
@@ -10,7 +10,7 @@ rust-version = "1.88"
 license = "MIT"
 description = "A command-line internet speed test tool"
 readme = "README.md"
-exclude = ["server/"]
+exclude = ["server/", "location_fetcher.py", "renovate.json"]
 default-run = "cf_speedtest"
 
 [[bin]]

@@ -18,7 +18,7 @@ Here is an example of cf_speedtest running on an [AWS m5zn.6xlarge instance](htt
 $ cargo install cf_speedtest
 ```
 
-Prebuilt binaries for Linux, Windows, macOS and FreeBSD are attached to each [GitHub release](https://github.com/12932/cf_speedtest/releases) from 0.10.0 on.
+Prebuilt binaries for Linux, Windows, macOS and FreeBSD are attached to each [GitHub release](https://github.com/12932/cf_speedtest/releases) from 0.10.0 on. The Linux binaries need glibc 2.18 or newer (Debian 8, Ubuntu 14.04 and later); the Windows binaries need no Visual C++ runtime.
 
 ## Usage
 ```bash

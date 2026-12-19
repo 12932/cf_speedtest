@@ -147,6 +147,9 @@ jobs:
           curl -sSfL "https://github.com/cross-rs/cross/releases/download/$CROSS_VERSION/cross-x86_64-unknown-linux-musl.tar.gz" | tar xz
           echo "$dir" >> "$GITHUB_PATH"
       - name: Cross-compile the tests and the release binary
+        env:
+          # 0.2.5's NetBSD image lacks libexecinfo, which std links on NetBSD
+          CROSS_TARGET_X86_64_UNKNOWN_NETBSD_IMAGE: ghcr.io/cross-rs/x86_64-unknown-netbsd:main
         run: |
           cross test --release --locked --no-run --target x86_64-unknown-netbsd
           cross build --release --locked --target x86_64-unknown-netbsd
